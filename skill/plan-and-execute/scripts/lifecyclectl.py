@@ -724,8 +724,8 @@ def terminate_live_runner(plan_dir: Path, *, force: bool, retain_lease: bool = F
             if not legacy_child:
                 raise LifecycleError("Runner ownership is uncertain; verify it has stopped before cancellation")
             # The only safe compatibility path for a legacy PID-only lease is a
-            # direct child whose process start predates the lease and whose pidfd
-            # can be verified with waitid(P_PIDFD). All other legacy leases stay uncertain.
+            # direct child whose process start predates the lease and whose child
+            # ownership is verified with waitid(P_PID, WNOWAIT) after opening a stable pidfd.
             legacy_child_fd = _open_verified_legacy_child_pidfd(lease)
         if state == "owned" and lease.get("pid") == os.getpid():
             raise LifecycleError("Refusing to cancel the lifecycle process itself")
