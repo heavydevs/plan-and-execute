@@ -7142,6 +7142,7 @@ def fail_task(
     Rate-limit/availability events are never failure evidence.
     """
     task = find_task(manifest, task_id)
+    assert_execution_reconciliation_current(manifest, task)
     if task["status"] != "in_progress":
         raise PlanError(f"Task {task['id']} is not in progress")
     recovered_subtasks = recover_in_progress_subtasks(task, reason)
@@ -7243,6 +7244,7 @@ def fail_task(
 def block_task(plan_dir: Path, manifest: dict[str, Any], task_id: str, reason: str, *, event: str = "blocked") -> dict[str, Any]:
     """Block a pending task without counting a new attempt (e.g. ladder exhausted)."""
     task = find_task(manifest, task_id)
+    assert_execution_reconciliation_current(manifest, task)
     if task["status"] not in ("pending", "in_progress"):
         raise PlanError(f"Task {task['id']} cannot be blocked from status {task['status']}")
     if task["status"] == "in_progress":
@@ -7443,6 +7445,7 @@ def _reset_task_locked(
     reconciliation_report: str | None = None,
 ) -> dict[str, Any]:
     task = find_task(manifest, task_id)
+    assert_execution_reconciliation_current(manifest, task)
     was_completed = task.get("status") == "completed"
     was_in_progress = task.get("status") == "in_progress"
     requires_reconciliation = was_in_progress or execution_outcome_uncertain(task)
