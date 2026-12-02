@@ -625,13 +625,13 @@ def _process_started_at_epoch(pid: int) -> float | None:
 
 
 def _open_verified_legacy_child_pidfd(lease: dict[str, Any]) -> int:
-    """Open a stable handle only for an unreaped direct child predating the legacy lease."""
+    """Open a stable handle only for a direct child that predates the legacy lease."""
     pid = lease.get("pid")
     if not (
         sys.platform.startswith("linux")
         and hasattr(os, "pidfd_open")
         and hasattr(os, "waitid")
-        and hasattr(os, "P_PIDFD")
+        and hasattr(os, "P_PID")
         and hasattr(os, "WEXITED")
         and hasattr(os, "WNOHANG")
         and hasattr(os, "WNOWAIT")
@@ -650,17 +650,22 @@ def _open_verified_legacy_child_pidfd(lease: dict[str, Any]) -> int:
         lease_epoch = dt.datetime.fromisoformat(created_at.replace("Z", "+00:00")).timestamp()
     except (TypeError, ValueError, OverflowError) as exc:
         raise LifecycleError("Legacy runner lease creation time is invalid") from exc
-    started_at = _process_started_at_epoch(pid)
-    if started_at is None or started_at > lease_epoch + 0.05:
+    started_before_open = _process_started_at_epoch(pid)
+    if started_before_open is None or started_before_open > lease_epoch + 0.05:
         raise LifecycleError("Legacy PID may have been reused since its lease was written")
     try:
         fd = os.pidfd_open(pid)
-    except (OSError, ProcessLookupError) as exc:
+    except OSError as exc:
         raise LifecycleError("Cannot acquire a stable handle for the legacy runner") from exc
     try:
-        # P_PIDFD is accepted by waitid only for a child of this process. Opening
-        # the pidfd first closes the PID-reuse gap between the check and ownership test.
-        os.waitid(os.P_PIDFD, fd, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        # Recheck the process start identity after opening the pidfd. If the old
+        # process exited and the PID was reused between these reads, fail closed.
+        started_after_open = _process_started_at_epoch(pid)
+        if started_after_open is None or started_after_open != started_before_open:
+            raise LifecycleError("Legacy PID changed while acquiring its stable process handle")
+        # P_PID confirms direct-child ownership without reaping. The pidfd remains
+        # the only handle used for signalling, so an exit/reuse after this check is safe.
+        os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
     except ChildProcessError as exc:
         os.close(fd)
         raise LifecycleError(
@@ -668,7 +673,10 @@ def _open_verified_legacy_child_pidfd(lease: dict[str, Any]) -> int:
         ) from exc
     except OSError as exc:
         os.close(fd)
-        raise LifecycleError("Cannot verify legacy runner child ownership through pidfd") from exc
+        raise LifecycleError("Cannot verify legacy runner child ownership through waitid") from exc
+    except BaseException:
+        os.close(fd)
+        raise
     return fd
 
 
