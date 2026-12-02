@@ -4652,9 +4652,19 @@ def verify_execution_reconciliation(manifest: dict[str, Any], uncertainty: dict[
     return current
 
 
+def assert_execution_reconciliation_current(
+    manifest: dict[str, Any], task: dict[str, Any]
+) -> None:
+    uncertainty = task.get("execution_uncertainty")
+    if isinstance(uncertainty, dict) and uncertainty.get("status") == "reconciled":
+        verify_execution_reconciliation(manifest, uncertainty)
+
+
 def next_runnable_task(manifest: dict[str, Any]) -> dict[str, Any] | None:
     completed = {task["id"] for task in manifest["tasks"] if task["status"] == "completed"}
     for task in manifest["tasks"]:
+        if task.get("status") == "pending":
+            assert_execution_reconciliation_current(manifest, task)
         context_prerequisites = set(learning_source_ids(manifest, task["id"]))
         if (
             task["status"] == "pending"
@@ -6791,6 +6801,7 @@ def claim_task(plan_dir: Path, manifest: dict[str, Any], task_id: str, route: di
 
 def _claim_task_locked(plan_dir: Path, manifest: dict[str, Any], task_id: str, route: dict[str, Any] | None) -> dict[str, Any]:
     task = find_task(manifest, task_id)
+    assert_execution_reconciliation_current(manifest, task)
     if execution_outcome_uncertain(task):
         raise PlanError(
             f"Task {task['id']} has an uncertain execution outcome; reconcile external effects before replay"
@@ -6972,6 +6983,7 @@ def _complete_task_locked(
     runner_proof_sha256: str | None = None,
 ) -> dict[str, Any]:
     task = find_task(manifest, task_id)
+    assert_execution_reconciliation_current(manifest, task)
     if execution_outcome_uncertain(task):
         raise PlanError(
             f"Task {task['id']} has an uncertain execution outcome; reconcile external effects before completion"
