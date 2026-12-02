@@ -19,6 +19,7 @@ import re
 import shlex
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -7329,12 +7330,42 @@ def _execution_reconciliation_evidence(
             raise PlanError(f"{label} must be outside the disposable plan work root")
         return relative, target
 
+    def read_checked_file(target: Path, label: str, max_bytes: int) -> tuple[bytes, str]:
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            descriptor = os.open(str(target), flags)
+        except OSError as exc:
+            raise PlanError(f"Cannot open {label} without following symlinks: {exc}") from exc
+        try:
+            before = os.fstat(descriptor)
+            if not stat.S_ISREG(before.st_mode):
+                raise PlanError(f"{label} must be a regular file")
+            if before.st_size > max_bytes:
+                raise PlanError(f"{label} exceeds its {max_bytes}-byte limit")
+            with os.fdopen(descriptor, "rb", closefd=False) as stream:
+                content = stream.read(max_bytes + 1)
+            after = os.fstat(descriptor)
+            if (
+                len(content) > max_bytes
+                or before.st_dev != after.st_dev
+                or before.st_ino != after.st_ino
+                or before.st_size != after.st_size
+                or before.st_mtime_ns != after.st_mtime_ns
+            ):
+                raise PlanError(f"{label} changed while it was being read")
+            return content, hashlib.sha256(content).hexdigest()
+        except OSError as exc:
+            raise PlanError(f"Cannot read {label}: {exc}") from exc
+        finally:
+            os.close(descriptor)
+
     relative, target = checked_external_file(report_file, "Execution reconciliation report")
+    report_bytes, report_sha256 = read_checked_file(
+        target, "Execution reconciliation report", 131072
+    )
     try:
-        if target.stat().st_size > 131072:
-            raise PlanError("Execution reconciliation report must be at most 128 KiB")
-        report = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, ValueError) as exc:
+        report = json.loads(report_bytes.decode("utf-8"))
+    except (UnicodeError, ValueError) as exc:
         raise PlanError(f"Cannot read a valid JSON execution reconciliation report: {exc}") from exc
     if not isinstance(report, dict) or report.get("schema_version") != 1:
         raise PlanError("Execution reconciliation report must use schema_version 1")
@@ -7357,6 +7388,7 @@ def _execution_reconciliation_evidence(
         raise PlanError("Reconciliation report needs 1 to 32 evidence files")
     checked_evidence: list[dict[str, str]] = []
     seen: set[str] = {relative}
+    total_evidence_bytes = 0
     for item in evidence:
         if not isinstance(item, dict):
             raise PlanError("Each reconciliation evidence item must contain path and sha256")
@@ -7367,13 +7399,18 @@ def _execution_reconciliation_evidence(
         seen.add(evidence_path)
         if not isinstance(expected_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
             raise PlanError(f"Reconciliation evidence has an invalid SHA-256: {evidence_path}")
-        actual_sha = file_sha256(evidence_file)
+        evidence_bytes, actual_sha = read_checked_file(
+            evidence_file, f"Reconciliation evidence {evidence_path}", 4194304
+        )
+        total_evidence_bytes += len(evidence_bytes)
+        if total_evidence_bytes > 67108864:
+            raise PlanError("Reconciliation evidence exceeds the 64 MiB aggregate limit")
         if actual_sha != expected_sha:
             raise PlanError(f"Reconciliation evidence changed: {evidence_path}")
         checked_evidence.append({"path": evidence_path, "sha256": actual_sha})
     return {
         "path": relative,
-        "sha256": file_sha256(target),
+        "sha256": report_sha256,
         "recorded_at": now_utc(),
         "task_id": task_id,
         "attempt": attempt,
