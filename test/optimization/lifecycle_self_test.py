@@ -16,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "skill" / "plan-and-execute" / "scripts"))
 import planctl  # noqa: E402
 import lifecyclectl  # noqa: E402
+from lifecycle_self_test import sample_spec  # noqa: E402
 
 
 class GuardedCleanupTests(unittest.TestCase):
@@ -260,6 +261,163 @@ class RunnerLeaseTests(unittest.TestCase):
             if child.poll() is None:
                 child.kill()
                 child.wait(timeout=5)
+
+
+class InterruptionRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = Path(self.tmp.name).resolve()
+        spec = sample_spec()
+        spec["tasks"][0]["subtasks"].append({
+            "id": "S002",
+            "title": "Verify external side effect",
+            "objective": "A second resumable subtask used to exercise interruption recovery.",
+        })
+        self.plan = planctl.create_plan(
+            self.repo, spec, ".ai-work", "interrupted-lifecycle-plan"
+        )
+
+    def start_and_interrupt(self):
+        _, manifest = planctl.load_plan(self.plan)
+        planctl.claim_task(self.plan, manifest, "001", None)
+        _, manifest = planctl.load_plan(self.plan)
+        planctl.set_subtask_state(self.plan, manifest, "001", "S001", "completed")
+        _, manifest = planctl.load_plan(self.plan)
+        planctl.set_subtask_state(self.plan, manifest, "001", "S002", "in_progress")
+        self.assertEqual(lifecyclectl.recover_interrupted_tasks(self.plan), 1)
+        return planctl.load_plan(self.plan)[1]
+
+    def make_reconciliation_report(self, manifest, *, outcome="not_applied", disposition="safe_to_retry", attempt=None):
+        evidence_file = self.repo / "external-effect-check.txt"
+        evidence_file.write_text(
+            "The provider operation lookup returned no matching operation for this task attempt.\n",
+            encoding="utf-8",
+        )
+        report = {
+            "schema_version": 1,
+            "task_id": "001",
+            "attempt": (
+                planctl.find_task(manifest, "001")["attempts"]
+                if attempt is None else attempt
+            ),
+            "outcome": outcome,
+            "disposition": disposition,
+            "summary": (
+                "The external operation was queried by its stable request identifier. "
+                "No matching operation or committed side effect was found."
+            ),
+            "reconciled_by": "lifecycle regression fixture",
+            "evidence": [{
+                "path": evidence_file.name,
+                "sha256": planctl.file_sha256(evidence_file),
+            }],
+        }
+        report_file = self.repo / "reconciliation.json"
+        report_file.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        return report_file
+
+    def test_recovery_preserves_completed_subtasks_and_blocks_uncertain_replay(self):
+        manifest = self.start_and_interrupt()
+        task = planctl.find_task(manifest, "001")
+        states = {item["id"]: item["status"] for item in task["subtasks"]}
+        self.assertEqual(states, {"S001": "completed", "S002": "pending"})
+        self.assertEqual(task["status"], "pending")
+        self.assertTrue(planctl.execution_outcome_uncertain(task))
+        self.assertIsNone(planctl.next_runnable_task(manifest))
+        with self.assertRaisesRegex(planctl.PlanError, "uncertain execution outcome"):
+            planctl.claim_task(self.plan, manifest, "001", None)
+
+    def test_reconciliation_is_bound_to_task_attempt_and_evidence_hashes(self):
+        manifest = self.start_and_interrupt()
+        wrong_attempt = planctl.find_task(manifest, "001")["attempts"] + 1
+        report = self.make_reconciliation_report(manifest, attempt=wrong_attempt)
+        with self.assertRaisesRegex(planctl.PlanError, "different attempt"):
+            planctl.reset_task(
+                self.plan, manifest, "001", reconciliation_report=report.name
+            )
+        task = planctl.find_task(planctl.load_plan(self.plan)[1], "001")
+        self.assertTrue(planctl.execution_outcome_uncertain(task))
+
+        report = self.make_reconciliation_report(manifest)
+        _, current = planctl.load_plan(self.plan)
+        reset = planctl.reset_task(
+            self.plan, current, "001", reconciliation_report=report.name
+        )
+        self.assertEqual(reset["status"], "pending")
+        self.assertEqual(reset["execution_uncertainty"]["status"], "reconciled")
+        self.assertEqual(planctl.next_runnable_task(planctl.load_plan(self.plan)[1])["id"], "001")
+
+        (self.repo / "external-effect-check.txt").write_text(
+            "Evidence altered after reconciliation and must invalidate the reset.\n",
+            encoding="utf-8",
+        )
+        _, changed = planctl.load_plan(self.plan)
+        errors = planctl.validate_plan(self.plan, changed)
+        self.assertTrue(any("Reconciliation evidence changed" in error for error in errors))
+
+    def test_applied_or_unknown_external_effect_cannot_be_reset_for_replay(self):
+        manifest = self.start_and_interrupt()
+        report = self.make_reconciliation_report(
+            manifest, outcome="unknown", disposition="manual_followup"
+        )
+        with self.assertRaisesRegex(planctl.PlanError, "only when reconciliation proves"):
+            planctl.reset_task(
+                self.plan, manifest, "001", reconciliation_report=report.name
+            )
+        task = planctl.find_task(planctl.load_plan(self.plan)[1], "001")
+        self.assertTrue(planctl.execution_outcome_uncertain(task))
+        with self.assertRaisesRegex(planctl.PlanError, "uncertain execution outcome"):
+            planctl.claim_task(self.plan, planctl.load_plan(self.plan)[1], "001", None)
+
+    def test_crash_after_manifest_replace_recovers_authoritative_subtask_state(self):
+        manifest = self.start_and_interrupt()
+        task = planctl.find_task(manifest, "001")
+        task["subtasks"][1]["status"] = "in_progress"
+        task["subtasks"][1]["started_at"] = planctl.now_utc()
+
+        def simulated_crash(_plan_dir, _manifest):
+            raise RuntimeError("simulated process loss after manifest replace")
+
+        with self.assertRaisesRegex(RuntimeError, "simulated process loss"):
+            planctl.save_manifest(
+                self.plan, manifest, _after_manifest_replace=simulated_crash
+            )
+        recovered_projection = planctl.recover_projections(self.plan)
+        self.assertTrue(recovered_projection["projection_lag_detected"])
+        disk_manifest = planctl.load_plan(self.plan)[1]
+        disk_task = planctl.find_task(disk_manifest, "001")
+        self.assertEqual(disk_task["subtasks"][0]["status"], "completed")
+        self.assertEqual(disk_task["subtasks"][1]["status"], "in_progress")
+
+        self.assertEqual(lifecyclectl.recover_interrupted_tasks(self.plan), 1)
+        final_task = planctl.find_task(planctl.load_plan(self.plan)[1], "001")
+        self.assertEqual(
+            {item["id"]: item["status"] for item in final_task["subtasks"]},
+            {"S001": "completed", "S002": "pending"},
+        )
+        self.assertTrue(planctl.execution_outcome_uncertain(final_task))
+
+    def test_failed_manifest_replace_does_not_fabricate_a_checkpoint(self):
+        manifest = self.start_and_interrupt()
+        task = planctl.find_task(manifest, "001")
+        task["subtasks"][1]["status"] = "completed"
+        task["subtasks"][1]["completed_at"] = planctl.now_utc()
+        original_write = planctl.atomic_write_json
+
+        def fail_before_manifest_replace(path, value):
+            if Path(path) == self.plan / planctl.MANIFEST:
+                raise OSError("simulated failure before manifest replace")
+            return original_write(path, value)
+
+        with patch.object(planctl, "atomic_write_json", side_effect=fail_before_manifest_replace):
+            with self.assertRaisesRegex(OSError, "before manifest replace"):
+                planctl.save_manifest(self.plan, manifest)
+        disk_manifest = planctl.load_plan(self.plan)[1]
+        disk_task = planctl.find_task(disk_manifest, "001")
+        self.assertEqual(disk_task["subtasks"][0]["status"], "completed")
+        self.assertEqual(disk_task["subtasks"][1]["status"], "pending")
+        self.assertTrue(planctl.execution_outcome_uncertain(disk_task))
 
 
 if __name__ == "__main__":
