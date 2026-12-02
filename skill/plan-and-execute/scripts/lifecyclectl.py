@@ -504,11 +504,15 @@ def status_payload(repo_root: str | Path = ".", work_root: str = DEFAULT_WORK_RO
     plan_dir, manifest = active
     lease = read_lease(plan_dir)
     live = lease_is_live(lease)
-    uncertain_tasks = [
-        str(task.get("id"))
-        for task in manifest.get("tasks", [])
-        if planctl.execution_outcome_uncertain(task)
-    ]
+    uncertain_tasks: list[str] = []
+    for task in manifest.get("tasks", []):
+        try:
+            planctl.assert_execution_reconciliation_current(manifest, task)
+        except planctl.PlanError:
+            uncertain_tasks.append(str(task.get("id")))
+            continue
+        if planctl.execution_outcome_uncertain(task):
+            uncertain_tasks.append(str(task.get("id")))
     return {
         "status": "running" if live else str(manifest.get("state", "planned")),
         "repo_root": str(root),
