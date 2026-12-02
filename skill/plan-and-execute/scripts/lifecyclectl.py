@@ -596,6 +596,102 @@ def _terminate_owned_runner(lease: dict[str, Any], *, force: bool) -> None:
         os.close(fd)
 
 
+def _process_started_at_epoch(pid: int) -> float | None:
+    """Best-effort Linux process start time, used only to reject reused legacy PIDs."""
+    if not sys.platform.startswith("linux") or type(pid) is not int or pid <= 0:
+        return None
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="ascii")
+        fields = raw[raw.rfind(")") + 2 :].split()
+        start_ticks = int(fields[19])
+        boot_line = next(
+            line for line in Path("/proc/stat").read_text(encoding="ascii").splitlines()
+            if line.startswith("btime ")
+        )
+        boot_epoch = int(boot_line.split()[1])
+        ticks_per_second = int(os.sysconf("SC_CLK_TCK"))
+        if ticks_per_second <= 0:
+            return None
+        return boot_epoch + start_ticks / ticks_per_second
+    except (OSError, ValueError, IndexError, StopIteration, AttributeError):
+        return None
+
+
+def _open_verified_legacy_child_pidfd(lease: dict[str, Any]) -> int:
+    """Open a stable handle only for an unreaped direct child predating the legacy lease."""
+    pid = lease.get("pid")
+    if not (
+        sys.platform.startswith("linux")
+        and hasattr(os, "pidfd_open")
+        and hasattr(os, "waitid")
+        and hasattr(os, "P_PIDFD")
+        and hasattr(os, "WEXITED")
+        and hasattr(os, "WNOHANG")
+        and hasattr(os, "WNOWAIT")
+        and hasattr(signal, "pidfd_send_signal")
+        and type(pid) is int
+        and pid > 0
+        and lease.get("hostname") == socket.gethostname()
+    ):
+        raise LifecycleError(
+            "Legacy PID-only runner ownership is uncertain; verify and stop it externally"
+        )
+    created_at = lease.get("created_at")
+    if not isinstance(created_at, str) or not created_at.strip():
+        raise LifecycleError("Legacy runner lease has no creation time; ownership cannot be reconciled")
+    try:
+        lease_epoch = dt.datetime.fromisoformat(created_at.replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise LifecycleError("Legacy runner lease creation time is invalid") from exc
+    started_at = _process_started_at_epoch(pid)
+    if started_at is None or started_at > lease_epoch + 0.05:
+        raise LifecycleError("Legacy PID may have been reused since its lease was written")
+    try:
+        fd = os.pidfd_open(pid)
+    except (OSError, ProcessLookupError) as exc:
+        raise LifecycleError("Cannot acquire a stable handle for the legacy runner") from exc
+    try:
+        # P_PIDFD is accepted by waitid only for a child of this process. Opening
+        # the pidfd first closes the PID-reuse gap between the check and ownership test.
+        os.waitid(os.P_PIDFD, fd, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    except ChildProcessError as exc:
+        os.close(fd)
+        raise LifecycleError(
+            "Legacy PID-only lease does not identify an unreaped child of this controller"
+        ) from exc
+    except OSError as exc:
+        os.close(fd)
+        raise LifecycleError("Cannot verify legacy runner child ownership through pidfd") from exc
+    return fd
+
+
+def _terminate_verified_legacy_child(pidfd: int, *, force: bool) -> None:
+    """Stop a verified child through the already-open pidfd; never signal by PID."""
+    try:
+        poller = select.poll()
+        poller.register(pidfd, select.POLLIN)
+        if poller.poll(0):
+            return
+        try:
+            signal.pidfd_send_signal(pidfd, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        if poller.poll(7000):
+            return
+        if not force:
+            raise LifecycleError(
+                "Verified legacy child did not stop; retry with --force or stop it externally"
+            )
+        try:
+            signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+        if not poller.poll(3000):
+            raise LifecycleError("Verified legacy child has not stopped; preserving workspace")
+    finally:
+        os.close(pidfd)
+
+
 def terminate_live_runner(plan_dir: Path, *, force: bool, retain_lease: bool = False) -> dict[str, Any] | None:
     plan_dir, manifest = planctl.load_plan(plan_dir)
     with planctl.plan_writer_lock(plan_dir):
@@ -603,8 +699,19 @@ def terminate_live_runner(plan_dir: Path, *, force: bool, retain_lease: bool = F
         if lease and lease.get("plan_id") != manifest["plan_id"]:
             raise LifecycleError("Runner lease belongs to a different plan")
         state = lease_owner_state(lease)
+        legacy_child_fd = None
         if state == "uncertain":
-            raise LifecycleError("Runner ownership is uncertain; verify it has stopped before cancellation")
+            legacy_child = bool(
+                lease
+                and not lease.get("process_start")
+                and lease.get("hostname") == socket.gethostname()
+            )
+            if not legacy_child:
+                raise LifecycleError("Runner ownership is uncertain; verify it has stopped before cancellation")
+            # The only safe compatibility path for a legacy PID-only lease is a
+            # direct child whose process start predates the lease and whose pidfd
+            # can be verified with waitid(P_PIDFD). All other legacy leases stay uncertain.
+            legacy_child_fd = _open_verified_legacy_child_pidfd(lease)
         if state == "owned" and lease.get("pid") == os.getpid():
             raise LifecycleError("Refusing to cancel the lifecycle process itself")
         # Revocation is published before a signal. A cancelled runner cannot
@@ -616,11 +723,21 @@ def terminate_live_runner(plan_dir: Path, *, force: bool, retain_lease: bool = F
             "nonce": secrets.token_hex(16),
         }
         marker["state"] = "cancelling"
-        planctl.atomic_write_json(lease_path(plan_dir), marker)
-        if state == "owned":
-            _terminate_owned_runner(lease, force=force)
-            if lease_owner_state(lease) not in {"stale", "absent"}:
-                raise LifecycleError("Runner stop cannot be established; preserving workspace")
+        try:
+            planctl.atomic_write_json(lease_path(plan_dir), marker)
+            if state == "owned":
+                _terminate_owned_runner(lease, force=force)
+                if lease_owner_state(lease) not in {"stale", "absent"}:
+                    raise LifecycleError("Runner stop cannot be established; preserving workspace")
+            elif legacy_child_fd is not None:
+                fd, legacy_child_fd = legacy_child_fd, None
+                _terminate_verified_legacy_child(fd, force=force)
+                marker["runner_absent"] = True
+                marker["legacy_child_pidfd_verified"] = True
+                planctl.atomic_write_json(lease_path(plan_dir), marker)
+        finally:
+            if legacy_child_fd is not None:
+                os.close(legacy_child_fd)
         if not retain_lease:
             unlink_if_present(lease_path(plan_dir))
         return lease
