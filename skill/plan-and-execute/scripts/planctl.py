@@ -3403,6 +3403,10 @@ def save_manifest(
                             f"Task {task['id']} has an uncertain execution outcome; only a verified reconciliation report may release it"
                         )
                 if isinstance(uncertainty, dict) and uncertainty.get("status") == "reconciled":
+                    if uncertainty.get("task_id") != str(task.get("id")):
+                        raise PlanError(
+                            f"Task {task['id']} reconciliation record belongs to a different task"
+                        )
                     verify_execution_reconciliation(manifest, uncertainty)
                 if execution_outcome_uncertain(task) and task.get("status") in {"in_progress", "completed"}:
                     raise PlanError(
