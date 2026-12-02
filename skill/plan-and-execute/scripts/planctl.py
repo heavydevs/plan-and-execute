@@ -4624,7 +4624,7 @@ def execution_outcome_uncertain(task: dict[str, Any]) -> bool:
     return not (isinstance(record, dict) and record.get("status") == "reconciled")
 
 
-def verify_execution_reconciliation(manifest: dict[str, Any], uncertainty: dict[str, Any]) -> dict[str, str]:
+def verify_execution_reconciliation(manifest: dict[str, Any], uncertainty: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(uncertainty, dict) or uncertainty.get("status") != "reconciled":
         raise PlanError("Execution outcome has not been reconciled")
     evidence = uncertainty.get("reconciliation")
@@ -4632,11 +4632,23 @@ def verify_execution_reconciliation(manifest: dict[str, Any], uncertainty: dict[
         raise PlanError("A reconciliation report is required before replay")
     report_path = evidence.get("path")
     expected_sha = evidence.get("sha256")
-    if not isinstance(report_path, str) or not isinstance(expected_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
-        raise PlanError("Reconciliation report path or SHA-256 is invalid")
-    current = _execution_reconciliation_evidence(manifest, report_path)
+    task_id = uncertainty.get("task_id")
+    attempt = uncertainty.get("attempt")
+    if (
+        not isinstance(report_path, str)
+        or not isinstance(expected_sha, str)
+        or not re.fullmatch(r"[0-9a-f]{64}", expected_sha)
+        or not isinstance(task_id, str)
+        or type(attempt) is not int
+    ):
+        raise PlanError("Reconciliation report identity or SHA-256 is invalid")
+    current = _execution_reconciliation_evidence(
+        manifest, report_path, task_id=task_id, attempt=attempt
+    )
     if current["sha256"] != expected_sha:
         raise PlanError("Reconciliation report changed after it was recorded")
+    if current["evidence"] != evidence.get("evidence"):
+        raise PlanError("Reconciliation evidence references changed after they were recorded")
     return current
 
 
@@ -7264,7 +7276,13 @@ def complete_design_phase(
     return task
 
 
-def _execution_reconciliation_evidence(manifest: dict[str, Any], report_file: str) -> dict[str, str]:
+def _execution_reconciliation_evidence(
+    manifest: dict[str, Any],
+    report_file: str,
+    *,
+    task_id: str,
+    attempt: int,
+) -> dict[str, Any]:
     if not isinstance(report_file, str) or not report_file.strip():
         raise PlanError("A repository-relative reconciliation report is required")
     repo_root_value = manifest.get("repo_root")
@@ -7273,32 +7291,80 @@ def _execution_reconciliation_evidence(manifest: dict[str, Any], report_file: st
     repo_root = Path(repo_root_value).expanduser().resolve()
     if not repo_root.is_dir():
         raise PlanError("Reconciliation report repository root is unavailable")
-    relative = checked_relative_path(report_file.strip(), "Execution reconciliation report")
-    relative_path = Path(relative)
-    reject_symlink_components(repo_root, relative_path, "Execution reconciliation report")
-    target = repo_root / relative_path
-    if target.is_symlink() or not target.is_file():
-        raise PlanError("Execution reconciliation report must be a regular file")
     work_relative = checked_relative_path(
         str(manifest.get("work_root", WORK_ROOT_DEFAULT)), "Plan work root"
     )
     work_path = (repo_root / work_relative).resolve()
-    target_resolved = target.resolve()
-    try:
-        target_resolved.relative_to(work_path)
-    except ValueError:
-        pass
-    else:
-        raise PlanError("Execution reconciliation report must be outside the disposable plan work root")
+
+    def checked_external_file(value: Any, label: str) -> tuple[str, Path]:
+        if not isinstance(value, str) or not value.strip():
+            raise PlanError(f"{label} path is required")
+        relative = checked_relative_path(value.strip(), label)
+        relative_path = Path(relative)
+        reject_symlink_components(repo_root, relative_path, label)
+        target = repo_root / relative_path
+        if target.is_symlink() or not target.is_file():
+            raise PlanError(f"{label} must be a regular file")
+        try:
+            target.resolve().relative_to(work_path)
+        except ValueError:
+            pass
+        else:
+            raise PlanError(f"{label} must be outside the disposable plan work root")
+        return relative, target
+
+    relative, target = checked_external_file(report_file, "Execution reconciliation report")
     try:
         if target.stat().st_size > 131072:
             raise PlanError("Execution reconciliation report must be at most 128 KiB")
-        content = target.read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as exc:
-        raise PlanError(f"Cannot read execution reconciliation report: {exc}") from exc
-    if len(content.strip()) < 40:
-        raise PlanError("Execution reconciliation report must explain the external-effect reconciliation")
-    return {"path": relative, "sha256": file_sha256(target), "recorded_at": now_utc()}
+        report = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise PlanError(f"Cannot read a valid JSON execution reconciliation report: {exc}") from exc
+    if not isinstance(report, dict) or report.get("schema_version") != 1:
+        raise PlanError("Execution reconciliation report must use schema_version 1")
+    if report.get("task_id") != task_id:
+        raise PlanError("Execution reconciliation report belongs to a different task")
+    if type(report.get("attempt")) is not int or report["attempt"] != attempt:
+        raise PlanError("Execution reconciliation report belongs to a different attempt")
+    if report.get("outcome") != "not_applied" or report.get("disposition") != "safe_to_retry":
+        raise PlanError(
+            "Replay is allowed only when reconciliation proves the external effect was not applied"
+        )
+    summary = report.get("summary")
+    reconciled_by = report.get("reconciled_by")
+    if not isinstance(summary, str) or len(summary.strip()) < 40:
+        raise PlanError("Reconciliation report needs a substantive outcome summary")
+    if not isinstance(reconciled_by, str) or not reconciled_by.strip():
+        raise PlanError("Reconciliation report must identify who performed the reconciliation")
+    evidence = report.get("evidence")
+    if not isinstance(evidence, list) or not evidence or len(evidence) > 32:
+        raise PlanError("Reconciliation report needs 1 to 32 evidence files")
+    checked_evidence: list[dict[str, str]] = []
+    seen: set[str] = {relative}
+    for item in evidence:
+        if not isinstance(item, dict):
+            raise PlanError("Each reconciliation evidence item must contain path and sha256")
+        evidence_path, evidence_file = checked_external_file(item.get("path"), "Reconciliation evidence")
+        expected_sha = item.get("sha256")
+        if evidence_path in seen:
+            raise PlanError("Reconciliation report contains duplicate evidence paths")
+        seen.add(evidence_path)
+        if not isinstance(expected_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+            raise PlanError(f"Reconciliation evidence has an invalid SHA-256: {evidence_path}")
+        actual_sha = file_sha256(evidence_file)
+        if actual_sha != expected_sha:
+            raise PlanError(f"Reconciliation evidence changed: {evidence_path}")
+        checked_evidence.append({"path": evidence_path, "sha256": actual_sha})
+    return {
+        "path": relative,
+        "sha256": file_sha256(target),
+        "recorded_at": now_utc(),
+        "task_id": task_id,
+        "attempt": attempt,
+        "outcome": report["outcome"],
+        "disposition": report["disposition"],
+        "evidence": checked_evidence,
+    }
 
 
 def reset_task(
@@ -7332,16 +7398,27 @@ def _reset_task_locked(
             raise PlanError(
                 f"Task {task['id']} has an uncertain execution outcome; provide --reconciliation-report before reset or replay"
             )
-        evidence = _execution_reconciliation_evidence(manifest, reconciliation_report)
         uncertainty = task.get("execution_uncertainty")
+        attempt = (
+            uncertainty.get("attempt")
+            if isinstance(uncertainty, dict) and type(uncertainty.get("attempt")) is int
+            else int(task.get("attempts", 0) or 0)
+        )
+        evidence = _execution_reconciliation_evidence(
+            manifest, reconciliation_report, task_id=str(task["id"]), attempt=attempt
+        )
         if not isinstance(uncertainty, dict):
             uncertainty = {
                 "detected_at": now_utc(),
                 "reason": "Task was reset while execution may have produced external effects.",
+                "task_id": str(task["id"]),
+                "attempt": attempt,
             }
         else:
             uncertainty = dict(uncertainty)
         uncertainty["status"] = "reconciled"
+        uncertainty["task_id"] = str(task["id"])
+        uncertainty["attempt"] = attempt
         uncertainty["reconciled_at"] = now_utc()
         uncertainty["reconciliation"] = evidence
         task["execution_uncertainty"] = uncertainty
