@@ -2576,7 +2576,9 @@ def render_todo(manifest: dict[str, Any]) -> str:
     lines = [f"# TODO — {manifest['title']}", ""]
     for task in manifest["tasks"]:
         suffix = ""
-        if task["status"] == "in_progress":
+        if execution_outcome_uncertain(task):
+            suffix = " _(execution outcome uncertain; reconciliation required before replay)_"
+        elif task["status"] == "in_progress":
             suffix = " _(in progress)_"
         elif task["status"] == "blocked":
             suffix = " _(blocked)_"
@@ -3393,6 +3395,18 @@ def save_manifest(
             disk_tasks = {str(item["id"]): item for item in disk_manifest.get("tasks", [])}
             for task in manifest.get("tasks", []):
                 previous = disk_tasks.get(str(task["id"]), {})
+                uncertainty = task.get("execution_uncertainty")
+                if execution_outcome_uncertain(previous) and not execution_outcome_uncertain(task):
+                    if not isinstance(uncertainty, dict) or uncertainty.get("status") != "reconciled":
+                        raise PlanError(
+                            f"Task {task['id']} has an uncertain execution outcome; only a verified reconciliation report may release it"
+                        )
+                if isinstance(uncertainty, dict) and uncertainty.get("status") == "reconciled":
+                    verify_execution_reconciliation(manifest, uncertainty)
+                if execution_outcome_uncertain(task) and task.get("status") in {"in_progress", "completed"}:
+                    raise PlanError(
+                        f"Task {task['id']} has an uncertain execution outcome; reconcile external effects before replay or completion"
+                    )
                 if task.get("status") == "in_progress" and previous.get("status") != "in_progress":
                     if bound_lease:
                         task["runner_lease_generation"] = bound_lease["generation"]
@@ -4341,6 +4355,28 @@ def validate_plan(plan_dir: Path, manifest: dict[str, Any] | None = None) -> lis
         task_id = task.get("id", "?")
         if task.get("status") not in VALID_STATUSES:
             errors.append(f"Task {task_id}: invalid status {task.get('status')!r}")
+        uncertainty = task.get("execution_uncertainty")
+        if uncertainty is not None:
+            if not isinstance(uncertainty, dict):
+                errors.append(f"Task {task_id}: execution_uncertainty must be an object")
+            else:
+                uncertainty_status = uncertainty.get("status")
+                if uncertainty_status not in {"uncertain", "reconciled"}:
+                    errors.append(f"Task {task_id}: invalid execution_uncertainty status {uncertainty_status!r}")
+                if not isinstance(uncertainty.get("detected_at"), str) or not uncertainty.get("detected_at", "").strip():
+                    errors.append(f"Task {task_id}: execution_uncertainty.detected_at is required")
+                if not isinstance(uncertainty.get("reason"), str) or not uncertainty.get("reason", "").strip():
+                    errors.append(f"Task {task_id}: execution_uncertainty.reason is required")
+                if uncertainty_status == "uncertain" and task.get("status") not in {"pending", "blocked"}:
+                    errors.append(f"Task {task_id}: uncertain execution cannot be in progress or completed")
+                if uncertainty_status == "reconciled":
+                    if not isinstance(uncertainty.get("reconciled_at"), str) or not uncertainty.get("reconciled_at", "").strip():
+                        errors.append(f"Task {task_id}: reconciled execution needs reconciled_at")
+                    else:
+                        try:
+                            verify_execution_reconciliation(manifest, uncertainty)
+                        except PlanError as exc:
+                            errors.append(f"Task {task_id}: invalid execution reconciliation: {exc}")
         path_value = task.get("file")
         if not isinstance(path_value, str):
             errors.append(f"Task {task_id}: missing task file")
@@ -4580,12 +4616,37 @@ def learning_source_ids(manifest: dict[str, Any], target_id: str) -> list[str]:
     return sources
 
 
+def execution_outcome_uncertain(task: dict[str, Any]) -> bool:
+    """Fail closed unless an interrupted execution has a verified reconciliation."""
+    if "execution_uncertainty" not in task:
+        return False
+    record = task.get("execution_uncertainty")
+    return not (isinstance(record, dict) and record.get("status") == "reconciled")
+
+
+def verify_execution_reconciliation(manifest: dict[str, Any], uncertainty: dict[str, Any]) -> dict[str, str]:
+    if not isinstance(uncertainty, dict) or uncertainty.get("status") != "reconciled":
+        raise PlanError("Execution outcome has not been reconciled")
+    evidence = uncertainty.get("reconciliation")
+    if not isinstance(evidence, dict):
+        raise PlanError("A reconciliation report is required before replay")
+    report_path = evidence.get("path")
+    expected_sha = evidence.get("sha256")
+    if not isinstance(report_path, str) or not isinstance(expected_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+        raise PlanError("Reconciliation report path or SHA-256 is invalid")
+    current = _execution_reconciliation_evidence(manifest, report_path)
+    if current["sha256"] != expected_sha:
+        raise PlanError("Reconciliation report changed after it was recorded")
+    return current
+
+
 def next_runnable_task(manifest: dict[str, Any]) -> dict[str, Any] | None:
     completed = {task["id"] for task in manifest["tasks"] if task["status"] == "completed"}
     for task in manifest["tasks"]:
         context_prerequisites = set(learning_source_ids(manifest, task["id"]))
         if (
             task["status"] == "pending"
+            and not execution_outcome_uncertain(task)
             and set(task["dependencies"]).issubset(completed)
             and context_prerequisites.issubset(completed)
         ):
@@ -6718,6 +6779,10 @@ def claim_task(plan_dir: Path, manifest: dict[str, Any], task_id: str, route: di
 
 def _claim_task_locked(plan_dir: Path, manifest: dict[str, Any], task_id: str, route: dict[str, Any] | None) -> dict[str, Any]:
     task = find_task(manifest, task_id)
+    if execution_outcome_uncertain(task):
+        raise PlanError(
+            f"Task {task['id']} has an uncertain execution outcome; reconcile external effects before replay"
+        )
     if task["status"] != "pending":
         raise PlanError(f"Task {task['id']} is not pending; current status: {task['status']}")
     completed = {item["id"] for item in manifest["tasks"] if item["status"] == "completed"}
@@ -6895,6 +6960,10 @@ def _complete_task_locked(
     runner_proof_sha256: str | None = None,
 ) -> dict[str, Any]:
     task = find_task(manifest, task_id)
+    if execution_outcome_uncertain(task):
+        raise PlanError(
+            f"Task {task['id']} has an uncertain execution outcome; reconcile external effects before completion"
+        )
     if runner_proof_sha256 is not None and not re.fullmatch(r"[0-9a-f]{64}", runner_proof_sha256):
         raise PlanError("Runner proof digest must be a canonical SHA-256 hash")
     if task["status"] != "in_progress":
@@ -7195,9 +7264,92 @@ def complete_design_phase(
     return task
 
 
-def reset_task(plan_dir: Path, manifest: dict[str, Any], task_id: str) -> dict[str, Any]:
+def _execution_reconciliation_evidence(manifest: dict[str, Any], report_file: str) -> dict[str, str]:
+    if not isinstance(report_file, str) or not report_file.strip():
+        raise PlanError("A repository-relative reconciliation report is required")
+    repo_root_value = manifest.get("repo_root")
+    if not isinstance(repo_root_value, str) or not repo_root_value.strip():
+        raise PlanError("Cannot reconcile execution without a repository root")
+    repo_root = Path(repo_root_value).expanduser().resolve()
+    if not repo_root.is_dir():
+        raise PlanError("Reconciliation report repository root is unavailable")
+    relative = checked_relative_path(report_file.strip(), "Execution reconciliation report")
+    relative_path = Path(relative)
+    reject_symlink_components(repo_root, relative_path, "Execution reconciliation report")
+    target = repo_root / relative_path
+    if target.is_symlink() or not target.is_file():
+        raise PlanError("Execution reconciliation report must be a regular file")
+    work_relative = checked_relative_path(
+        str(manifest.get("work_root", WORK_ROOT_DEFAULT)), "Plan work root"
+    )
+    work_path = (repo_root / work_relative).resolve()
+    target_resolved = target.resolve()
+    try:
+        target_resolved.relative_to(work_path)
+    except ValueError:
+        pass
+    else:
+        raise PlanError("Execution reconciliation report must be outside the disposable plan work root")
+    try:
+        if target.stat().st_size > 131072:
+            raise PlanError("Execution reconciliation report must be at most 128 KiB")
+        content = target.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise PlanError(f"Cannot read execution reconciliation report: {exc}") from exc
+    if len(content.strip()) < 40:
+        raise PlanError("Execution reconciliation report must explain the external-effect reconciliation")
+    return {"path": relative, "sha256": file_sha256(target), "recorded_at": now_utc()}
+
+
+def reset_task(
+    plan_dir: Path,
+    manifest: dict[str, Any],
+    task_id: str,
+    *,
+    reconciliation_report: str | None = None,
+) -> dict[str, Any]:
+    assert_runner_lease(plan_dir, require_owned_if_present=True)
+    with plan_writer_lock(plan_dir):
+        assert_runner_lease(plan_dir, require_owned_if_present=True)
+        return _reset_task_locked(
+            plan_dir, manifest, task_id, reconciliation_report=reconciliation_report
+        )
+
+
+def _reset_task_locked(
+    plan_dir: Path,
+    manifest: dict[str, Any],
+    task_id: str,
+    *,
+    reconciliation_report: str | None = None,
+) -> dict[str, Any]:
     task = find_task(manifest, task_id)
     was_completed = task.get("status") == "completed"
+    was_in_progress = task.get("status") == "in_progress"
+    requires_reconciliation = was_in_progress or execution_outcome_uncertain(task)
+    if requires_reconciliation:
+        if not reconciliation_report:
+            raise PlanError(
+                f"Task {task['id']} has an uncertain execution outcome; provide --reconciliation-report before reset or replay"
+            )
+        evidence = _execution_reconciliation_evidence(manifest, reconciliation_report)
+        uncertainty = task.get("execution_uncertainty")
+        if not isinstance(uncertainty, dict):
+            uncertainty = {
+                "detected_at": now_utc(),
+                "reason": "Task was reset while execution may have produced external effects.",
+            }
+        else:
+            uncertainty = dict(uncertainty)
+        uncertainty["status"] = "reconciled"
+        uncertainty["reconciled_at"] = now_utc()
+        uncertainty["reconciliation"] = evidence
+        task["execution_uncertainty"] = uncertainty
+        task.setdefault("history", []).append(
+            {"at": now_utc(), "event": "execution_reconciled", "reconciliation": evidence}
+        )
+    elif reconciliation_report:
+        raise PlanError("A reconciliation report is accepted only for an uncertain or interrupted task")
     removed_learning_files = (
         remove_learning_artifacts_from_source(plan_dir, manifest, task)
         if was_completed
@@ -7527,7 +7679,10 @@ def command_fail(args: argparse.Namespace) -> None:
 
 def command_reset(args: argparse.Namespace) -> None:
     plan_dir, manifest = load_plan(args.plan)
-    task = reset_task(plan_dir, manifest, args.task)
+    task = reset_task(
+        plan_dir, manifest, args.task,
+        reconciliation_report=getattr(args, "reconciliation_report", None),
+    )
     print(json.dumps(task, ensure_ascii=False, indent=2))
 
 
@@ -7738,9 +7893,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     fail.set_defaults(func=command_fail)
 
-    reset = sub.add_parser("reset", help="Reset a task to pending")
+    reset = sub.add_parser("reset", help="Reset a task to pending after any required reconciliation")
     reset.add_argument("--plan", required=True)
     reset.add_argument("--task", required=True)
+    reset.add_argument(
+        "--reconciliation-report",
+        help="Repository-relative report that reconciles possible external effects before replay",
+    )
     reset.set_defaults(func=command_reset)
 
 
