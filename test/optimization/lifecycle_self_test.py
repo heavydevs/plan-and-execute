@@ -2,6 +2,7 @@
 """Task 018 regression cases. More lifecycle and fencing cases belong here."""
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 import socket
@@ -221,6 +222,33 @@ class RunnerLeaseTests(unittest.TestCase):
                 terminate.assert_not_called()
             self.assertEqual(lifecyclectl.read_lease(self.plan), old)
 
+    def test_legacy_pid_reused_after_lease_is_not_signalled(self):
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            old = {
+                "schema_version": 1,
+                "plan_id": self.plan.name,
+                "hostname": socket.gethostname(),
+                "pid": child.pid,
+                "nonce": "legacy-reused-pid",
+                "created_at": (
+                    dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=1)
+                ).isoformat(),
+            }
+            planctl.atomic_write_json(lifecyclectl.lease_path(self.plan), old)
+            with patch.object(lifecyclectl, "_terminate_owned_runner") as terminate:
+                with self.assertRaisesRegex(
+                    lifecyclectl.LifecycleError, "PID may have been reused"
+                ):
+                    lifecyclectl.terminate_live_runner(self.plan, force=True)
+                terminate.assert_not_called()
+            self.assertIsNone(child.poll(), "A post-lease child must not be signalled")
+            self.assertEqual(lifecyclectl.read_lease(self.plan), old)
+        finally:
+            if child.poll() is None:
+                child.terminate()
+                child.wait(timeout=5)
+
     def test_stale_release_cannot_remove_replacement(self):
         old = lifecyclectl.acquire_lease(self.plan)
         self.assertTrue(lifecyclectl.release_lease(self.plan, old))
@@ -359,6 +387,10 @@ class InterruptionRecoveryTests(unittest.TestCase):
         _, changed = planctl.load_plan(self.plan)
         errors = planctl.validate_plan(self.plan, changed)
         self.assertTrue(any("Reconciliation evidence changed" in error for error in errors))
+        with self.assertRaisesRegex(planctl.PlanError, "Reconciliation evidence changed"):
+            planctl.next_runnable_task(changed)
+        with self.assertRaisesRegex(planctl.PlanError, "Reconciliation evidence changed"):
+            planctl.claim_task(self.plan, changed, "001", None)
 
     def test_applied_or_unknown_external_effect_cannot_be_reset_for_replay(self):
         manifest = self.start_and_interrupt()
