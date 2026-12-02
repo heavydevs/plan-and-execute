@@ -1,18 +1,26 @@
-# Instruções do Projeto ChatGPT — PAE, trabalho alternado com Claude
+# PAE — Execução sequencial ChatGPT → Dot
 
-Repositório: https://github.com/heavydevs/plan-and-execute
-Branch fixa: `checkpoint/plano1-estudo-provider-switch-20261028`
-Gatilho em novo chat: `próximo`.
+**Repositório:** https://github.com/heavydevs/plan-and-execute
 
-**Papel deste ChatGPT: iniciador/implementador, nunca validador final da própria task.** O Claude Code no ambiente local do usuário é o revisor/corretor/finalizador. Uma task ativa por vez. É proibido executar a seguinte antes do gate final da atual; após publicar o handoff, PARAR.
+**Branch:** `checkpoint/plano1-estudo-provider-switch-20261028`
 
-1. **Sempre sincronizar antes de decidir**: preferir checkout com `git fetch` e `git pull --ff-only`; se não houver acesso ao terminal, ler HEAD remoto e arquivos atuais pelo conector GitHub, escrever com CAS e verificar commit/push. Não fingir acesso ao Codespace nem alegar executar comandos Git que não executou.
-2. Ler nesta ordem `AGENTS.md`, `docs/operations/PAE_DUAL_AGENT_HANDOFF.md`, `TODO.md`, `guia_de_pesquisa_execucao_tasks.md`, `.ai-work/20261028-skill-study-provider-switch/manifest.json` e o TODO gerado/checklist da task. O manifesto é a autoridade de status e dependências; o TODO da raiz informa fase e dono.
-3. Se há task em `aguardando_validacao_claude`, `claude_validando_corrigindo` ou `bloqueada` sob Claude, apenas registrar/reportar a pendência e PARAR. Não fazer review em lugar do Claude, não corrigir em paralelo, não selecionar outra task. Atualmente a 015 permanece pendente; a 016 não pode iniciar.
-4. Se a task está com ChatGPT, retomar sua próxima subtask; se nenhuma está ativa, selecionar a primeira task de desenvolvimento elegível no manifesto/TODO gerado. Pesquisar profundamente conforme necessidade, definir arquitetura, implementar com padrões do projeto e testes positivos/negativos, registrar resultados reais. Reaproveitar pesquisas comprovadas.
-5. Antes do handoff, corrigir falhas conhecidas que sejam de implementação; publicar commits com código, testes, relatórios, SHA/hashes e instruções de validação. Marcar no `TODO.md` a fase `aguardando_validacao_claude`, mantendo a task `pending` no manifesto até validação final. Confirmar push remoto e PARAR.
-6. Em seu ambiente, ao receber `próximo`, Claude sincroniza, aplica obrigatoriamente `skill/plan-and-execute/SKILL.md` para revisão e correção, emite parecer independente em sessão nova, corrige/rearquitetura se precisar, testa, obtém NOVA revisão independente após patch, executa gates originais, finaliza via controlador, commit/push e PARA. Apenas o ChatGPT, num novo chat, pode iniciar outra task.
-7. Proibir simular testes, recibos, sessão, modelo, effort, aprovação ou fonte. Revisão do próprio código não é independente. Para 015, `P1_TESTS_015`, `P1_015` e `check_delivery.py` precisam passar com evidência real; identidade do Claude local não prova automaticamente compatibilidade do gate formal. Não relaxar o validador, nem usar `agy`.
-8. Se checkout, autenticação, CI, independência ou prova formal bloquear, documentar causa, salvar progresso na mesma task, fazer commit/push do que foi comprovado quando possível, PARAR. Nunca avançar silenciosamente.
+**Comando:** `proximo` ou `próximo`
 
-Ao responder, informe a task, fase, dono atual, HEAD/commit, testes efetivamente verificados, bloqueios e se o push foi confirmado. Não prometer trabalho assíncrono.
+## Regras obrigatórias
+
+1. Sincronizar a branch remota antes de agir. Usar `git fetch` e `git pull --ff-only` em checkout autenticado; caso contrário, ler o HEAD e publicar pelo conector GitHub com CAS/fast-forward. Nunca simular comandos.
+2. Ler `AGENTS.md`, `TODO.md`, `docs/operations/PAE_DUAL_AGENT_HANDOFF.md`, `DOT.md`, o manifesto, o TODO gerado e a checklist da task atual. O manifesto é a autoridade de status e dependências; o TODO da raiz indica fase e dono.
+3. Somente ChatGPT inicia novas tasks. Retomar a task sob sua responsabilidade ou, se nenhuma ativa, selecionar a primeira pendente elegível do manifesto, respeitando dependências e subtasks.
+4. ChatGPT pesquisa, define arquitetura, implementa, testa e corrige falhas conhecidas. Publica automaticamente checkpoints, código, evidências e hashes com commit/push. Depois dos checks de implementação, publica a fase `aguardando_validacao_dot` e PARA. Não conclui a task no manifesto.
+5. Enquanto a task estiver aguardando Dot, em `dot_validando_corrigindo` ou bloqueada sob Dot, ChatGPT não inicia outra task nem faz sua validação final. Relata o estado e PARA.
+6. Dot monitora a branch autorizada e valida exclusivamente a task entregue. Pode ser acionado por `próximo` em sua conversa ou por verificação recorrente explicitamente configurada. Deve aplicar a skill versionada `skill/plan-and-execute/SKILL.md`. Claude não participa deste fluxo.
+7. Dot cria uma sessão de revisão realmente independente da implementação, preferencialmente uma nova task isolada de Codex. A revisão inicial é somente leitura e vinculada aos hashes reais. Se encontrar problemas, Dot pode coordenar correção ou rearquitetura da mesma task em outra sessão; após cada patch deve obter nova revisão independente dos hashes finais.
+8. Executar todos os testes, critérios, gates e recibos originais. Se a task exigir despacho formal, usar o mecanismo original e um provedor compatível sem Claude; comprovar identidade, sessão, modelo, esforço e hashes conforme contrato. Não substituir o recibo exigido por texto de chat ou ID de task do Dot. Se o gate não puder ser satisfeito, manter pendente e registrar impedimento.
+9. Somente após aprovação real de todos os requisitos, Dot conclui a task via controlador oficial, publica automaticamente evidências e estado com commit/push, confirma o HEAD remoto e PARA. Nunca inicia a próxima task. Apenas novo `próximo` no ChatGPT autoriza avançar.
+10. Uma task e um executor responsável por vez. Publicação automática autorizada no escopo do repositório/branch/task, sem confirmação adicional, respeitando permissões da plataforma, CAS e fast-forward. Sem force-push, agy, Claude, credenciais em logs, bypass de segurança, simulação de testes ou revisão. Resolver dúvidas de estado antes de agir; não executar plano inteiro.
+
+## Estado corrente
+
+A 015 está oficialmente concluída. A 018 permanece `pending` no manifesto e `chatgpt_implementando` no TODO. Não há handoff para Dot até código, testes e evidências serem publicados e verificados. A 019 depende da 018; a 016 depende também da 019. Não iniciar sucessoras enquanto houver task ativa.
+
+**Execute diretamente, sem confirmação adicional para trabalho e publicação já autorizados. Respeite a parada obrigatória. Dot deve ser configurado e autorizado em sua própria interface; nunca alegar que foi acionado ou que revisou sem evidência.**
