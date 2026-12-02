@@ -4372,6 +4372,8 @@ def validate_plan(plan_dir: Path, manifest: dict[str, Any] | None = None) -> lis
                 if uncertainty_status == "reconciled":
                     if not isinstance(uncertainty.get("reconciled_at"), str) or not uncertainty.get("reconciled_at", "").strip():
                         errors.append(f"Task {task_id}: reconciled execution needs reconciled_at")
+                    elif uncertainty.get("task_id") != str(task_id):
+                        errors.append(f"Task {task_id}: reconciliation record belongs to a different task")
                     else:
                         try:
                             verify_execution_reconciliation(manifest, uncertainty)
@@ -4657,6 +4659,8 @@ def assert_execution_reconciliation_current(
 ) -> None:
     uncertainty = task.get("execution_uncertainty")
     if isinstance(uncertainty, dict) and uncertainty.get("status") == "reconciled":
+        if uncertainty.get("task_id") != str(task.get("id")):
+            raise PlanError("Execution reconciliation record belongs to a different task")
         verify_execution_reconciliation(manifest, uncertainty)
 
 
