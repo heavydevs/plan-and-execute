@@ -42,7 +42,9 @@ class LifecycleError(RuntimeError):
 
 
 def utc_now() -> str:
-    return dt.datetime.now(dt.timezone.utc).replace(microsecond=0).isoformat()
+    # Preserve sub-second precision for legacy lease migration checks; a rounded
+    # timestamp could otherwise make a newly started PID look older than its lease.
+    return dt.datetime.now(dt.timezone.utc).isoformat()
 
 
 def parse_time(value: Any) -> dt.datetime | None:
