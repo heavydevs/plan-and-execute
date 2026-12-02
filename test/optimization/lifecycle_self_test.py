@@ -223,6 +223,8 @@ class RunnerLeaseTests(unittest.TestCase):
             self.assertEqual(lifecyclectl.read_lease(self.plan), old)
 
     def test_legacy_pid_reused_after_lease_is_not_signalled(self):
+        if not sys.platform.startswith("linux"):
+            self.skipTest("The verified legacy-child pidfd compatibility path is Linux-only")
         child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
         try:
             old = {
