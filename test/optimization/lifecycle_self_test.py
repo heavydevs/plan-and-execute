@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import json
+import os
+import socket
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "skill" / "plan-and-execute" / "scripts"))
@@ -174,6 +178,88 @@ class ScopedReceiptTests(unittest.TestCase):
             receipt, self.dep, manifest=self.manifest)
         self.assertFalse(verdict["valid"])
         self.assertIn("scoped_input_mismatch:dependency.txt", verdict["reasons"])
+
+
+class RunnerLeaseTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = Path(self.tmp.name).resolve()
+        self.plan = self.repo / ".ai-work" / "owned-plan"
+        self.plan.mkdir(parents=True)
+        self.manifest = {
+            "plan_id": self.plan.name, "repo_root": str(self.repo),
+            "work_root": ".ai-work", "state": "running", "summary_status": "pending",
+            "schema_version": 4, "generation": 1, "tasks": [],
+        }
+        planctl.atomic_write_json(self.plan / planctl.MANIFEST, self.manifest)
+        planctl.atomic_write_json(self.plan / planctl.SENTINEL, {"plan_id": self.plan.name})
+
+    def test_reused_pid_is_stale_and_never_signalled(self):
+        old = {"schema_version": 2, "plan_id": self.plan.name,
+               "hostname": socket.gethostname(), "pid": os.getpid(),
+               "process_start": "old-start", "nonce": "old", "generation": "old", "state": "owned"}
+        planctl.atomic_write_json(lifecyclectl.lease_path(self.plan), old)
+        with patch.object(lifecyclectl, "process_start_identity", return_value="new-start"), \
+             patch.object(lifecyclectl, "_terminate_owned_runner") as terminate:
+            self.assertFalse(lifecyclectl.lease_is_live(old))
+            lifecyclectl.terminate_live_runner(self.plan, force=True)
+            terminate.assert_not_called()
+
+    def test_legacy_live_and_remote_leases_block_without_signalling(self):
+        for host in (socket.gethostname(), "remote-host.example"):
+            old = {"schema_version": 1, "plan_id": self.plan.name,
+                   "hostname": host, "pid": os.getpid(), "nonce": "legacy"}
+            planctl.atomic_write_json(lifecyclectl.lease_path(self.plan), old)
+            self.assertTrue(lifecyclectl.lease_is_live(old))
+            with self.assertRaises(lifecyclectl.LifecycleError):
+                lifecyclectl.acquire_lease(self.plan, force=True)
+            with patch.object(lifecyclectl, "_terminate_owned_runner") as terminate:
+                with self.assertRaises(lifecyclectl.LifecycleError):
+                    lifecyclectl.terminate_live_runner(self.plan, force=True)
+                terminate.assert_not_called()
+            self.assertEqual(lifecyclectl.read_lease(self.plan), old)
+
+    def test_stale_release_cannot_remove_replacement(self):
+        old = lifecyclectl.acquire_lease(self.plan)
+        self.assertTrue(lifecyclectl.release_lease(self.plan, old))
+        replacement = lifecyclectl.acquire_lease(self.plan)
+        self.addCleanup(lifecyclectl.release_lease, self.plan, replacement)
+        self.assertNotEqual(old["generation"], replacement["generation"])
+        self.assertFalse(lifecyclectl.release_lease(self.plan, old))
+        self.assertEqual(lifecyclectl.read_lease(self.plan), replacement)
+
+    def test_revocation_fences_old_runner_even_after_manifest_refresh(self):
+        with lifecyclectl.runner_lease(self.plan) as token:
+            _, manifest = planctl.load_plan(self.plan)
+            replacement = {**token, "nonce": "replacement", "generation": "replacement"}
+            with planctl.plan_writer_lock(self.plan):
+                planctl.atomic_write_json(lifecyclectl.lease_path(self.plan), replacement)
+            _, refreshed = planctl.load_plan(self.plan)
+            with self.assertRaisesRegex(planctl.PlanError, "lease generation lost"):
+                planctl.save_manifest(self.plan, refreshed)
+            with self.assertRaisesRegex(planctl.PlanError, "lease generation lost"):
+                planctl.complete_task(self.plan, manifest, "001", {}, None)
+        self.assertEqual(lifecyclectl.read_lease(self.plan), replacement)
+
+    def test_owned_process_handle_stops_child_without_pid_only_kill(self):
+        if not (os.name == "nt" or (hasattr(os, "pidfd_open") and hasattr(__import__("signal"), "pidfd_send_signal"))):
+            self.skipTest("Stable signalling handle unavailable")
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        try:
+            identity = lifecyclectl.process_start_identity(child.pid)
+            if not identity:
+                self.skipTest("Cannot query child process identity")
+            lease = {"schema_version": 2, "plan_id": self.plan.name, "hostname": socket.gethostname(),
+                     "pid": child.pid, "process_start": identity, "nonce": "child", "generation": "child", "state": "owned"}
+            planctl.atomic_write_json(lifecyclectl.lease_path(self.plan), lease)
+            lifecyclectl.terminate_live_runner(self.plan, force=True)
+            child.wait(timeout=5)
+            self.assertIsNone(lifecyclectl.read_lease(self.plan))
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
 
 
 if __name__ == "__main__":

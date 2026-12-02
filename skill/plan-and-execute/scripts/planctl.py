@@ -1326,6 +1326,63 @@ def plan_writer_lock(
             print(f"warning: could not remove plan writer lock {lock_path}", file=sys.stderr)
 
 
+RUNNER_LEASE_FILE = ".runner-lease.json"
+_RUNNER_LEASE_BINDINGS = threading.local()
+
+
+def read_runner_lease(plan_dir: Path) -> dict[str, Any] | None:
+    path = plan_dir / RUNNER_LEASE_FILE
+    if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
+        raise PlanError("Runner lease must not be a symlink or junction")
+    if not path.exists():
+        return None
+    if not path.is_file():
+        raise PlanError("Invalid runner lease file")
+    lease = read_json(path)
+    if not isinstance(lease, dict) or not isinstance(lease.get("nonce"), str) or not lease["nonce"]:
+        raise PlanError("Invalid or torn runner lease; reconcile ownership before continuing")
+    return lease
+
+
+def bound_runner_lease(plan_dir: Path) -> dict[str, Any] | None:
+    bindings = getattr(_RUNNER_LEASE_BINDINGS, "leases", {})
+    return bindings.get(absolute_lexical(plan_dir))
+
+
+@contextmanager
+def bind_runner_lease(plan_dir: Path, token: dict[str, Any]) -> Iterator[None]:
+    key = absolute_lexical(plan_dir)
+    bindings = getattr(_RUNNER_LEASE_BINDINGS, "leases", None)
+    if bindings is None:
+        bindings = _RUNNER_LEASE_BINDINGS.leases = {}
+    if key in bindings:
+        raise PlanError("Runner already bound to a lease for this plan")
+    bindings[key] = dict(token)
+    try:
+        assert_runner_lease(plan_dir, require_owned_if_present=True)
+        yield
+    finally:
+        bindings.pop(key, None)
+
+
+def assert_runner_lease(plan_dir: Path, *, require_owned_if_present: bool = False) -> dict[str, Any] | None:
+    """Fence stale runner state writes independently of manifest generation refresh."""
+    bound = bound_runner_lease(plan_dir)
+    if bound is None and not require_owned_if_present:
+        return None
+    current = read_runner_lease(plan_dir)
+    if bound is None:
+        if current is not None:
+            raise PlanError("Runner lease exists; this controller does not own its generation")
+        return None
+    if (current != bound or bound.get("state") != "owned"
+            or bound.get("pid") != os.getpid()
+            or bound.get("hostname") != socket.gethostname()
+            or not bound.get("process_start") or not bound.get("generation")):
+        raise PlanError("Runner lease generation lost; refusing stale runner publication")
+    return bound
+
+
 def markdown_list(items: Iterable[str], empty: str = "- None") -> str:
     materialized = list(items)
     return "\n".join(f"- {item}" for item in materialized) if materialized else empty
@@ -3324,13 +3381,29 @@ def save_manifest(
     bump_generation: bool = True,
     _after_manifest_replace: Callable[[Path, dict[str, Any]], None] | None = None,
 ) -> None:
+    assert_runner_lease(plan_dir)
     with plan_writer_lock(plan_dir):
+        bound_lease = assert_runner_lease(plan_dir)
         manifest_path = plan_dir / MANIFEST
         schema_version = int(manifest.get("schema_version", 0) or 0)
         had_generation = "generation" in manifest
         previous_generation = manifest.get("generation")
         if manifest_path.is_file():
             disk_manifest = read_json(manifest_path)
+            disk_tasks = {str(item["id"]): item for item in disk_manifest.get("tasks", [])}
+            for task in manifest.get("tasks", []):
+                previous = disk_tasks.get(str(task["id"]), {})
+                if task.get("status") == "in_progress" and previous.get("status") != "in_progress":
+                    if bound_lease:
+                        task["runner_lease_generation"] = bound_lease["generation"]
+                    else:
+                        assert_runner_lease(plan_dir, require_owned_if_present=True)
+                        task.pop("runner_lease_generation", None)
+                if task.get("status") == "completed" and previous.get("status") == "in_progress":
+                    owner = previous.get("runner_lease_generation")
+                    lease = assert_runner_lease(plan_dir, require_owned_if_present=True)
+                    if owner and (lease is None or lease.get("generation") != owner):
+                        raise PlanError("Task claim belongs to a different runner lease generation")
             disk_gen = disk_manifest.get("generation")
             if isinstance(disk_gen, int) and not isinstance(disk_gen, bool):
                 mem_gen = expected_generation if expected_generation is not None else manifest.get("generation")
@@ -6637,6 +6710,13 @@ def remove_learning_artifacts_from_source(
 
 
 def claim_task(plan_dir: Path, manifest: dict[str, Any], task_id: str, route: dict[str, Any] | None) -> dict[str, Any]:
+    assert_runner_lease(plan_dir, require_owned_if_present=True)
+    with plan_writer_lock(plan_dir):
+        assert_runner_lease(plan_dir, require_owned_if_present=True)
+        return _claim_task_locked(plan_dir, manifest, task_id, route)
+
+
+def _claim_task_locked(plan_dir: Path, manifest: dict[str, Any], task_id: str, route: dict[str, Any] | None) -> dict[str, Any]:
     task = find_task(manifest, task_id)
     if task["status"] != "pending":
         raise PlanError(f"Task {task['id']} is not pending; current status: {task['status']}")
@@ -6784,6 +6864,28 @@ def require_runner_proof_for_learnings(
 
 
 def complete_task(
+    plan_dir: Path,
+    manifest: dict[str, Any],
+    task_id: str,
+    report: dict[str, Any],
+    result_file: str | None,
+    *,
+    runner_proof_sha256: str | None = None,
+) -> dict[str, Any]:
+    assert_runner_lease(plan_dir, require_owned_if_present=True)
+    with plan_writer_lock(plan_dir):
+        lease = assert_runner_lease(plan_dir, require_owned_if_present=True)
+        disk_task = find_task(read_json(plan_dir / MANIFEST), task_id)
+        owner = disk_task.get("runner_lease_generation")
+        if owner and (lease is None or lease.get("generation") != owner):
+            raise PlanError("Task claim belongs to a different runner lease generation")
+        return _complete_task_locked(
+            plan_dir, manifest, task_id, report, result_file,
+            runner_proof_sha256=runner_proof_sha256,
+        )
+
+
+def _complete_task_locked(
     plan_dir: Path,
     manifest: dict[str, Any],
     task_id: str,
@@ -7192,6 +7294,14 @@ def deterministic_summary(manifest: dict[str, Any]) -> str:
 
 
 def cleanup_plan(plan_dir: Path, manifest: dict[str, Any], force: bool = False) -> None:
+    plan_dir, _ = load_plan(plan_dir)
+    assert_runner_lease(plan_dir, require_owned_if_present=True)
+    with plan_writer_lock(plan_dir):
+        assert_runner_lease(plan_dir, require_owned_if_present=True)
+        _cleanup_plan_locked(plan_dir, manifest, force)
+
+
+def _cleanup_plan_locked(plan_dir: Path, manifest: dict[str, Any], force: bool) -> None:
     plan_dir, disk_manifest = load_plan(plan_dir)
     if _workspace_identity(manifest) != _workspace_identity(disk_manifest):
         raise PlanError("Refusing cleanup because manifest ownership changed")

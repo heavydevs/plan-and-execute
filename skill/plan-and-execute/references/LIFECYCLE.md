@@ -55,10 +55,10 @@ Ordinary interruption preserves tracked jobs and their evidence for resume; a co
 
 `.runner-lease.json` prevents duplicate runners.
 
-- A live local PID blocks another runner.
-- A stale local lease can be recovered.
-- Remote-host leases are treated conservatively for their configured freshness window.
-- Cancellation may stop the live owned runner before deleting planning state.
+- New leases bind the plan, host, PID, process-start identity and an opaque generation. Linux also binds the boot identity. A matching live identity blocks another runner; a demonstrably stale local identity can be replaced atomically.
+- A remote or legacy live PID without reliable identity is **uncertain**, not an authorization to steal the lease or signal a process. Force never bypasses this restriction; reconcile externally before continuing.
+- The lease and manifest use the same writer lock. Runner-originated manifest writes and task completion verify the bound lease generation; an old runner cannot complete after replacement or revocation, even after re-reading the manifest.
+- Cancellation revokes the lease before signalling and keeps the workspace until the runner and registered jobs have stopped. Linux uses a stable pidfd and Windows uses a verified process handle. Hosts without safe signalling support must stop the verified runner externally; no PID-only signalling fallback is permitted.
 
 Do not pass lease contents to implementation workers.
 

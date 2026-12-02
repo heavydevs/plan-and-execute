@@ -14,6 +14,7 @@ import datetime as dt
 import json
 import os
 import secrets
+import select
 import shutil
 import signal
 import socket
@@ -33,7 +34,7 @@ ACTIVE_FILE = ".active-plan.json"
 LEASE_FILE = ".runner-lease.json"
 LIFECYCLE_SCHEMA_VERSION = 1
 DEFAULT_WORK_ROOT = ".ai-work"
-REMOTE_LEASE_MAX_AGE_SECONDS = 24 * 60 * 60
+RUNNER_LEASE_SCHEMA_VERSION = 2
 
 
 class LifecycleError(RuntimeError):
@@ -65,8 +66,8 @@ def resolve_repo_root(value: str | Path) -> Path:
 
 def checked_work_root(value: str) -> Path:
     path = Path(value)
-    if path.is_absolute() or ".." in path.parts:
-        raise LifecycleError("work_root must be a repository-relative path")
+    if path.anchor or not path.parts or ".." in path.parts:
+        raise LifecycleError("work_root must be a non-empty repository-relative path")
     return path
 
 
@@ -75,8 +76,8 @@ def work_directory(repo_root: Path, work_root: str = DEFAULT_WORK_ROOT) -> Path:
     current = repo_root
     for part in relative.parts:
         current = current / part
-        if current.exists() and current.is_symlink():
-            raise LifecycleError(f"Lifecycle work root must not traverse a symlink: {current}")
+        if current.is_symlink() or getattr(current, "is_junction", lambda: False)():
+            raise LifecycleError(f"Lifecycle work root must not traverse a symlink or junction: {current}")
     return repo_root / relative
 
 
@@ -325,68 +326,102 @@ def pid_is_alive(pid: Any) -> bool:
 
 
 def read_lease(plan_dir: Path) -> dict[str, Any] | None:
-    path = lease_path(plan_dir)
-    if path.is_symlink():
-        raise LifecycleError(f"Runner lease must not be a symlink: {path}")
-    return read_json_file(path) if path.is_file() else None
+    try:
+        return planctl.read_runner_lease(plan_dir)
+    except planctl.PlanError as exc:
+        raise LifecycleError(str(exc)) from exc
+
+
+def process_start_identity(pid: int) -> str | None:
+    """Use the existing process identity query; include the Linux boot identity."""
+    if type(pid) is not int or pid <= 0:
+        return None
+    identity = jobctl.pid_identity(pid)
+    if not identity:
+        return None
+    if os.name == "nt":
+        return "nt:" + identity
+    if sys.platform.startswith("linux"):
+        try:
+            boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+        except OSError:
+            return None
+        return f"linux:{boot}:{identity}" if boot else None
+    return "posix:" + identity
+
+
+def lease_owner_state(lease: dict[str, Any] | None) -> str:
+    """Absent/stale/owned/uncertain are distinct; uncertainty never authorizes a signal."""
+    if not lease:
+        return "absent"
+    if lease.get("runner_absent") is True and lease.get("state") == "cancelling":
+        return "stale"
+    if lease.get("hostname") != socket.gethostname():
+        return "uncertain"
+    pid = lease.get("pid")
+    if type(pid) is not int or pid <= 0:
+        return "uncertain"
+    if not pid_is_alive(pid):
+        return "stale"
+    recorded = lease.get("process_start")
+    observed = process_start_identity(pid)
+    if not isinstance(recorded, str) or not recorded or not observed:
+        return "uncertain"
+    return "owned" if observed == recorded else "stale"
 
 
 def lease_is_live(lease: dict[str, Any] | None) -> bool:
-    if not lease:
-        return False
-    host = str(lease.get("hostname", ""))
-    if host == socket.gethostname():
-        return pid_is_alive(lease.get("pid"))
-    created = parse_time(lease.get("created_at"))
-    if created is None:
-        return False
-    age = (dt.datetime.now(dt.timezone.utc) - created).total_seconds()
-    return age < REMOTE_LEASE_MAX_AGE_SECONDS
+    # Compatibility predicate used by the watchdog: true also means that
+    # liveness is uncertain and launching another runner would be unsafe.
+    return bool(lease and (lease.get("state") == "cancelling"
+                or lease_owner_state(lease) in {"owned", "uncertain"}))
 
 
 def acquire_lease(plan_arg: str | Path, *, force: bool = False) -> dict[str, Any]:
     plan_dir, manifest = planctl.load_plan(plan_arg)
-    path = lease_path(plan_dir)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    token = {
-        "schema_version": LIFECYCLE_SCHEMA_VERSION,
-        "plan_id": manifest["plan_id"],
-        "pid": os.getpid(),
-        "hostname": socket.gethostname(),
-        "nonce": secrets.token_hex(16),
-        "created_at": utc_now(),
-    }
-    for _ in range(3):
-        try:
-            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            existing = read_lease(plan_dir)
-            if lease_is_live(existing) and not force:
-                raise LifecycleError(
-                    f"Plan {manifest['plan_id']} is already running "
-                    f"(host={existing.get('hostname')}, pid={existing.get('pid')})"
-                )
-            unlink_if_present(path)
-            continue
-        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
-            json.dump(token, handle, ensure_ascii=False, indent=2)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
+    with planctl.plan_writer_lock(plan_dir):
+        _, manifest = planctl.load_plan(plan_dir)
+        existing = read_lease(plan_dir)
+        if existing and existing.get("plan_id") != manifest["plan_id"]:
+            raise LifecycleError("Runner lease belongs to a different plan")
+        if lease_is_live(existing):
+            raise LifecycleError(
+                f"Plan {manifest['plan_id']} is already running or ownership is uncertain "
+                f"(host={existing.get('hostname')}, pid={existing.get('pid')}); "
+                "force cannot steal a live, uncertain or cancelling lease"
+            )
+        identity = process_start_identity(os.getpid())
+        if not identity:
+            raise LifecycleError("Cannot establish the runner process-start identity")
+        generation = secrets.token_hex(16)
+        token = {
+            "schema_version": RUNNER_LEASE_SCHEMA_VERSION,
+            "plan_id": manifest["plan_id"],
+            "pid": os.getpid(),
+            "hostname": socket.gethostname(),
+            "process_start": identity,
+            "nonce": generation,
+            "generation": generation,
+            "state": "owned",
+            "created_at": utc_now(),
+        }
+        # The same writer lock fences manifest commits and lease replacement.
+        # Atomic replacement avoids an unowned gap and torn lease payloads.
+        planctl.atomic_write_json(lease_path(plan_dir), token)
         return token
-    raise LifecycleError(f"Could not acquire runner lease: {path}")
 
 
 def release_lease(plan_arg: str | Path, token: dict[str, Any] | None) -> bool:
     plan_dir = Path(plan_arg).expanduser().resolve()
-    path = lease_path(plan_dir)
-    if not path.exists():
+    if token is None or not plan_dir.is_dir():
         return False
-    current = read_json_file(path)
-    if token and current and current.get("nonce") != token.get("nonce"):
+    if read_lease(plan_dir) != token:
         return False
-    unlink_if_present(path)
-    return True
+    with planctl.plan_writer_lock(plan_dir):
+        if read_lease(plan_dir) != token:
+            return False
+        unlink_if_present(lease_path(plan_dir))
+        return True
 
 
 @contextlib.contextmanager
@@ -394,18 +429,18 @@ def runner_lease(plan_arg: str | Path, *, force: bool = False) -> Iterator[dict[
     plan_dir, _ = planctl.load_plan(plan_arg)
     token = acquire_lease(plan_dir, force=force)
     try:
-        yield token
+        with planctl.bind_runner_lease(plan_dir, token):
+            yield token
     finally:
         release_lease(plan_dir, token)
-
 
 def recover_interrupted_tasks(plan_arg: str | Path, *, allow_live_lease: bool = False) -> int:
     plan_dir, manifest = planctl.load_plan(plan_arg)
     lease = read_lease(plan_dir)
-    if lease_is_live(lease) and int(lease.get("pid", -1)) != os.getpid() and not allow_live_lease:
-        raise LifecycleError(
-            f"Cannot recover while another runner is live (pid={lease.get('pid')})"
-        )
+    if lease_is_live(lease):
+        if not allow_live_lease or planctl.bound_runner_lease(plan_dir) is None:
+            raise LifecycleError("Cannot recover while another runner is live or ownership is uncertain")
+        planctl.assert_runner_lease(plan_dir, require_owned_if_present=True)
     recovered = 0
     recovered_subtasks: list[dict[str, str]] = []
     for task in manifest.get("tasks", []):
@@ -463,45 +498,108 @@ def status_payload(repo_root: str | Path = ".", work_root: str = DEFAULT_WORK_RO
     }
 
 
-def terminate_live_runner(plan_dir: Path, *, force: bool) -> dict[str, Any] | None:
-    lease = read_lease(plan_dir)
-    if not lease_is_live(lease):
-        unlink_if_present(lease_path(plan_dir))
-        return lease
-    host = str(lease.get("hostname", ""))
-    pid = int(lease.get("pid", -1))
-    if host != socket.gethostname():
-        if not force:
-            raise LifecycleError(
-                f"Runner appears live on another host ({host}); rerun cancel with --force only after verifying it stopped"
-            )
-        unlink_if_present(lease_path(plan_dir))
-        return lease
-    if pid == os.getpid():
-        raise LifecycleError("Refusing to cancel the lifecycle process itself")
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except ProcessLookupError:
-        unlink_if_present(lease_path(plan_dir))
-        return lease
-    deadline = time.monotonic() + 5.0
-    while time.monotonic() < deadline and pid_is_alive(pid):
-        time.sleep(0.1)
-    if pid_is_alive(pid):
-        if not force:
-            raise LifecycleError(
-                f"Runner pid {pid} did not stop. Retry with --force to terminate it before cleanup"
-            )
-        kill_signal = getattr(signal, "SIGKILL", signal.SIGTERM)
-        os.kill(pid, kill_signal)
-        deadline = time.monotonic() + 3.0
-        while time.monotonic() < deadline and pid_is_alive(pid):
-            time.sleep(0.1)
-        if pid_is_alive(pid):
-            raise LifecycleError(f"Runner pid {pid} could not be terminated safely")
-    unlink_if_present(lease_path(plan_dir))
-    return lease
+def _terminate_owned_runner(lease: dict[str, Any], *, force: bool) -> None:
+    """Signal only a stable process reference after checking its creation identity."""
+    pid = lease["pid"]
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.GetProcessTimes.argtypes = [wintypes.HANDLE, *([ctypes.POINTER(wintypes.FILETIME)] * 4)]
+        kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        kernel.WaitForSingleObject.restype = wintypes.DWORD
+        handle = kernel.OpenProcess(0x1000 | 0x00100000 | 0x0001, False, pid)
+        if not handle:
+            if lease_owner_state(lease) == "stale":
+                return
+            raise LifecycleError("Cannot open an owned Windows runner process handle")
+        try:
+            times = [wintypes.FILETIME() for _ in range(4)]
+            if not kernel.GetProcessTimes(handle, *[ctypes.byref(item) for item in times]):
+                raise LifecycleError("Cannot verify Windows runner creation identity")
+            identity = "nt:" + str((times[0].dwHighDateTime << 32) | times[0].dwLowDateTime)
+            if identity != lease.get("process_start"):
+                return
+            if kernel.WaitForSingleObject(handle, 0) == 0:
+                return
+            if not kernel.TerminateProcess(handle, 1) and kernel.WaitForSingleObject(handle, 0) != 0:
+                raise LifecycleError("Could not terminate the owned Windows runner")
+            if kernel.WaitForSingleObject(handle, 7000) != 0:
+                raise LifecycleError("Owned Windows runner has not stopped; preserving workspace")
+        finally:
+            kernel.CloseHandle(handle)
+        return
 
+    # A PID check followed by os.kill still has a PID-reuse race. On a host
+    # without a stable process signalling handle, refuse rather than guess.
+    if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
+        raise LifecycleError("Safe process-handle signalling unavailable; stop the verified runner externally")
+    try:
+        fd = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return
+    except OSError as exc:
+        raise LifecycleError("Cannot acquire a stable runner process handle") from exc
+    try:
+        state = lease_owner_state(lease)
+        if state == "stale":
+            return
+        if state != "owned":
+            raise LifecycleError("Cannot verify runner process-start identity")
+        poller = select.poll()
+        poller.register(fd, select.POLLIN)
+        if poller.poll(0):
+            return
+        try:
+            signal.pidfd_send_signal(fd, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        if poller.poll(7000):
+            return
+        if not force:
+            raise LifecycleError("Owned runner did not stop; retry with --force or stop it externally")
+        try:
+            signal.pidfd_send_signal(fd, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+        if not poller.poll(3000):
+            raise LifecycleError("Owned runner has not stopped; preserving workspace")
+    finally:
+        os.close(fd)
+
+
+def terminate_live_runner(plan_dir: Path, *, force: bool, retain_lease: bool = False) -> dict[str, Any] | None:
+    plan_dir, manifest = planctl.load_plan(plan_dir)
+    with planctl.plan_writer_lock(plan_dir):
+        lease = read_lease(plan_dir)
+        if lease and lease.get("plan_id") != manifest["plan_id"]:
+            raise LifecycleError("Runner lease belongs to a different plan")
+        state = lease_owner_state(lease)
+        if state == "uncertain":
+            raise LifecycleError("Runner ownership is uncertain; verify it has stopped before cancellation")
+        if state == "owned" and lease.get("pid") == os.getpid():
+            raise LifecycleError("Refusing to cancel the lifecycle process itself")
+        # Revocation is published before a signal. A cancelled runner cannot
+        # commit even if it handles SIGTERM or another writer refreshed state.
+        marker = dict(lease) if lease else {
+            "schema_version": RUNNER_LEASE_SCHEMA_VERSION,
+            "plan_id": manifest["plan_id"],
+            "runner_absent": True,
+            "nonce": secrets.token_hex(16),
+        }
+        marker["state"] = "cancelling"
+        planctl.atomic_write_json(lease_path(plan_dir), marker)
+        if state == "owned":
+            _terminate_owned_runner(lease, force=force)
+            if lease_owner_state(lease) not in {"stale", "absent"}:
+                raise LifecycleError("Runner stop cannot be established; preserving workspace")
+        if not retain_lease:
+            unlink_if_present(lease_path(plan_dir))
+        return lease
 
 def stop_plan_jobs(plan_dir: Path) -> list[str]:
     """Cancellation stops known live jobs before deleting their ownership evidence."""
@@ -535,23 +633,28 @@ def stop_plan_jobs(plan_dir: Path) -> list[str]:
 
 def remove_plan_workspace(plan_arg: str | Path) -> dict[str, Any]:
     plan_dir, manifest = planctl.load_plan(plan_arg)
-    plan_id = str(manifest.get("plan_id"))
-    root = Path(manifest["repo_root"]).resolve()
-    work_root = str(manifest.get("work_root", DEFAULT_WORK_ROOT))
-    stopped_jobs = stop_plan_jobs(plan_dir)
-    clear_active(plan_dir)
-    shutil.rmtree(plan_dir)
-    directory = work_directory(root, work_root)
-    parent_removed = False
-    try:
-        directory.rmdir()
-        parent_removed = True
-    except OSError:
-        pass
-    if parent_removed:
-        planctl.remove_git_exclude_entry(manifest.get("git_exclude"))
-    return {"plan_id": plan_id, "plan": str(plan_dir), "jobs_stopped": stopped_jobs}
-
+    with planctl.plan_writer_lock(plan_dir):
+        plan_dir, manifest = planctl.load_plan(plan_dir)
+        lease = read_lease(plan_dir)
+        if lease and (lease.get("plan_id") != manifest["plan_id"]
+                      or lease_owner_state(lease) in {"owned", "uncertain"}):
+            raise LifecycleError("Refusing to remove a live or unowned runner workspace")
+        plan_id = str(manifest.get("plan_id"))
+        root = Path(manifest["repo_root"]).resolve()
+        work_root = str(manifest.get("work_root", DEFAULT_WORK_ROOT))
+        stopped_jobs = stop_plan_jobs(plan_dir)
+        clear_active(plan_dir)
+        shutil.rmtree(plan_dir)
+        directory = work_directory(root, work_root)
+        parent_removed = False
+        try:
+            directory.rmdir()
+            parent_removed = True
+        except OSError:
+            pass
+        if parent_removed:
+            planctl.remove_git_exclude_entry(manifest.get("git_exclude"))
+        return {"plan_id": plan_id, "plan": str(plan_dir), "jobs_stopped": stopped_jobs}
 
 def all_recognized_plans(repo_root: Path, work_root: str) -> list[tuple[Path, dict[str, Any]]]:
     directory = work_directory(repo_root, work_root)
@@ -588,8 +691,11 @@ def cancel_workspace(repo_root: str | Path = ".", work_root: str = DEFAULT_WORK_
         selected = [active] if active else []
     removed: list[dict[str, Any]] = []
     for plan_dir, _ in selected:
-        terminate_live_runner(plan_dir, force=force)
-        removed.append(remove_plan_workspace(plan_dir))
+        # Keep the lease revocation and workspace removal in one writer
+        # critical section, including stop-before-delete for registered jobs.
+        with planctl.plan_writer_lock(plan_dir):
+            terminate_live_runner(plan_dir, force=force, retain_lease=True)
+            removed.append(remove_plan_workspace(plan_dir))
     pointer_removed = clear_active(repo_root=root, work_root=work_root)
     intake_removed = remove_intake(root, work_root)
     directory = work_directory(root, work_root)
