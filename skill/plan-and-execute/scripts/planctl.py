@@ -7605,6 +7605,12 @@ def _cleanup_plan_locked(plan_dir: Path, manifest: dict[str, Any], force: bool) 
     # Completion and cleanup authorization come from the on-disk authority,
     # not a caller's stale or modified copy of the manifest.
     manifest = disk_manifest
+    for task in manifest.get("tasks", []):
+        if execution_outcome_uncertain(task):
+            raise PlanError(
+                f"Refusing cleanup while task {task.get('id')} has an uncertain execution outcome"
+            )
+        assert_execution_reconciliation_current(manifest, task)
     jobs_root = plan_dir / "jobs"
     if jobs_root.is_symlink() or getattr(jobs_root, "is_junction", lambda: False)():
         raise PlanError("Refusing cleanup through a symlink or junction job workspace")
