@@ -7377,8 +7377,12 @@ def _execution_reconciliation_evidence(
         report = json.loads(report_bytes.decode("utf-8"))
     except (UnicodeError, ValueError) as exc:
         raise PlanError(f"Cannot read a valid JSON execution reconciliation report: {exc}") from exc
-    if not isinstance(report, dict) or report.get("schema_version") != 1:
-        raise PlanError("Execution reconciliation report must use schema_version 1")
+    if (
+        not isinstance(report, dict)
+        or type(report.get("schema_version")) is not int
+        or report.get("schema_version") != 1
+    ):
+        raise PlanError("Execution reconciliation report must use integer schema_version 1")
     if report.get("task_id") != task_id:
         raise PlanError("Execution reconciliation report belongs to a different task")
     if type(report.get("attempt")) is not int or report["attempt"] != attempt:
