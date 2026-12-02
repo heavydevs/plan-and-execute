@@ -433,6 +433,13 @@ class InterruptionRecoveryTests(unittest.TestCase):
                 self.plan, manifest, "001", reconciliation_report=report.name
             )
 
+    def test_force_cleanup_preserves_an_uncertain_plan_workspace(self):
+        manifest = self.start_and_interrupt()
+        with self.assertRaisesRegex(planctl.PlanError, "uncertain execution outcome"):
+            planctl.cleanup_plan(self.plan, manifest, force=True)
+        self.assertTrue(self.plan.is_dir())
+        self.assertTrue((self.plan / planctl.MANIFEST).is_file())
+
     def test_applied_or_unknown_external_effect_cannot_be_reset_for_replay(self):
         manifest = self.start_and_interrupt()
         report = self.make_reconciliation_report(
