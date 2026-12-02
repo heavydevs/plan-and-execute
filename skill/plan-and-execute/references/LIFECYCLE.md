@@ -79,7 +79,7 @@ Then reset the same task with the report path relative to the repository root:
 python <skill-dir>/scripts/planctl.py reset --plan <plan-path> --task 001 --reconciliation-report evidence/reconciliation.json
 ```
 
-The controller rechecks the report and every evidence hash on each validation/load. Reports and evidence must be regular non-symlink files outside the disposable plan workspace; reports are limited to 128 KiB and evidence lists to 32 files. The report is bound to the task and attempt that was interrupted. A changed report or evidence file invalidates the reconciliation.
+The controller rechecks the report and every evidence hash during plan validation, scheduler selection, task claim, task completion, and any state transition that reuses the reconciliation. Reports and evidence must be regular non-symlink files outside the disposable plan workspace; reports are limited to 128 KiB and evidence lists to 32 files. The report is bound to the task and attempt that was interrupted. A changed report or evidence file invalidates the reconciliation.
 
 Outcome values other than not_applied, or any disposition other than safe_to_retry, are deliberately rejected for replay. If the effect was applied, partially applied, or cannot be established, keep the task uncertain and reconcile/repair that external state explicitly; do not turn it into a blind retry. Reconciliation is evidence for safe retry, not proof that implementation acceptance tests passed.
 
