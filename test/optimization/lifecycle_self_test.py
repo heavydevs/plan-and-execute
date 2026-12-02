@@ -380,6 +380,15 @@ class InterruptionRecoveryTests(unittest.TestCase):
         self.assertEqual(reset["execution_uncertainty"]["status"], "reconciled")
         self.assertEqual(planctl.next_runnable_task(planctl.load_plan(self.plan)[1])["id"], "001")
 
+        original_report = report.read_bytes()
+        report.write_bytes(original_report + b" ")
+        _, changed_report = planctl.load_plan(self.plan)
+        report_errors = planctl.validate_plan(self.plan, changed_report)
+        self.assertTrue(any("Reconciliation report changed" in error for error in report_errors))
+        with self.assertRaisesRegex(planctl.PlanError, "Reconciliation report changed"):
+            planctl.next_runnable_task(changed_report)
+        report.write_bytes(original_report)
+
         (self.repo / "external-effect-check.txt").write_text(
             "Evidence altered after reconciliation and must invalidate the reset.\n",
             encoding="utf-8",
@@ -391,6 +400,36 @@ class InterruptionRecoveryTests(unittest.TestCase):
             planctl.next_runnable_task(changed)
         with self.assertRaisesRegex(planctl.PlanError, "Reconciliation evidence changed"):
             planctl.claim_task(self.plan, changed, "001", None)
+
+    def test_completion_revalidates_reconciliation_evidence(self):
+        manifest = self.start_and_interrupt()
+        report = self.make_reconciliation_report(manifest)
+        planctl.reset_task(
+            self.plan, manifest, "001", reconciliation_report=report.name
+        )
+        _, current = planctl.load_plan(self.plan)
+        planctl.claim_task(self.plan, current, "001", None)
+        _, claimed = planctl.load_plan(self.plan)
+        (self.repo / "external-effect-check.txt").write_text(
+            "The reconciliation evidence was replaced after the task was claimed.\n",
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(planctl.PlanError, "Reconciliation evidence changed"):
+            planctl.complete_task(self.plan, claimed, "001", {}, None)
+
+    def test_reconciliation_rejects_a_symlinked_report(self):
+        manifest = self.start_and_interrupt()
+        report = self.make_reconciliation_report(manifest)
+        target = self.repo / "reconciliation-real.json"
+        report.rename(target)
+        try:
+            report.symlink_to(target)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"Symlinks unavailable on this host: {exc}")
+        with self.assertRaisesRegex(planctl.PlanError, "symlink"):
+            planctl.reset_task(
+                self.plan, manifest, "001", reconciliation_report=report.name
+            )
 
     def test_applied_or_unknown_external_effect_cannot_be_reset_for_replay(self):
         manifest = self.start_and_interrupt()
