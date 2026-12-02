@@ -278,13 +278,17 @@ class InterruptionRecoveryTests(unittest.TestCase):
             self.repo, spec, ".ai-work", "interrupted-lifecycle-plan"
         )
 
-    def start_and_interrupt(self):
+    def start_task(self):
         _, manifest = planctl.load_plan(self.plan)
         planctl.claim_task(self.plan, manifest, "001", None)
         _, manifest = planctl.load_plan(self.plan)
         planctl.set_subtask_state(self.plan, manifest, "001", "S001", "completed")
         _, manifest = planctl.load_plan(self.plan)
         planctl.set_subtask_state(self.plan, manifest, "001", "S002", "in_progress")
+        return planctl.load_plan(self.plan)[1]
+
+    def start_and_interrupt(self):
+        self.start_task()
         self.assertEqual(lifecyclectl.recover_interrupted_tasks(self.plan), 1)
         return planctl.load_plan(self.plan)[1]
 
@@ -371,10 +375,9 @@ class InterruptionRecoveryTests(unittest.TestCase):
             planctl.claim_task(self.plan, planctl.load_plan(self.plan)[1], "001", None)
 
     def test_crash_after_manifest_replace_recovers_authoritative_subtask_state(self):
-        manifest = self.start_and_interrupt()
+        manifest = self.start_task()
         task = planctl.find_task(manifest, "001")
-        task["subtasks"][1]["status"] = "in_progress"
-        task["subtasks"][1]["started_at"] = planctl.now_utc()
+        task["last_error"] = "Checkpoint was committed before the simulated crash."
 
         def simulated_crash(_plan_dir, _manifest):
             raise RuntimeError("simulated process loss after manifest replace")
@@ -399,7 +402,7 @@ class InterruptionRecoveryTests(unittest.TestCase):
         self.assertTrue(planctl.execution_outcome_uncertain(final_task))
 
     def test_failed_manifest_replace_does_not_fabricate_a_checkpoint(self):
-        manifest = self.start_and_interrupt()
+        manifest = self.start_task()
         task = planctl.find_task(manifest, "001")
         task["subtasks"][1]["status"] = "completed"
         task["subtasks"][1]["completed_at"] = planctl.now_utc()
@@ -416,8 +419,12 @@ class InterruptionRecoveryTests(unittest.TestCase):
         disk_manifest = planctl.load_plan(self.plan)[1]
         disk_task = planctl.find_task(disk_manifest, "001")
         self.assertEqual(disk_task["subtasks"][0]["status"], "completed")
-        self.assertEqual(disk_task["subtasks"][1]["status"], "pending")
-        self.assertTrue(planctl.execution_outcome_uncertain(disk_task))
+        self.assertEqual(disk_task["subtasks"][1]["status"], "in_progress")
+        self.assertEqual(lifecyclectl.recover_interrupted_tasks(self.plan), 1)
+        recovered = planctl.find_task(planctl.load_plan(self.plan)[1], "001")
+        self.assertEqual(recovered["subtasks"][0]["status"], "completed")
+        self.assertEqual(recovered["subtasks"][1]["status"], "pending")
+        self.assertTrue(planctl.execution_outcome_uncertain(recovered))
 
 
 if __name__ == "__main__":
