@@ -49,7 +49,7 @@ python <skill-dir>/scripts/run_concise.py --plan <plan-path>
 
 An interruption is not automatically a technical failure. Recovery resets the interrupted task/subtask state needed for safe continuation without discarding implementation changes.
 
-Ordinary interruption preserves tracked jobs and their evidence for resume; a completed worker checkpoint resumes validation without another model dispatch.
+Ordinary interruption preserves tracked jobs and their evidence for resume; a completed worker checkpoint resumes validation without another model dispatch. Receipt validity uses the existing task contract digest and observes declared scoped inputs on the current task and its transitive dependencies. An unrelated file outside that closure is not a reason to invalidate the receipt. A changed or missing relevant input invalidates the prior receipt; a new completion must still match the declared contract.
 
 ## Lease
 

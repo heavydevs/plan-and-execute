@@ -123,5 +123,58 @@ class GuardedCleanupTests(unittest.TestCase):
         self.assert_preserved()
 
 
+class ScopedReceiptTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = Path(self.tmp.name).resolve()
+        self.source = self.repo / "dependency.txt"
+        self.source.write_text("original", encoding="utf-8")
+        self.other = self.repo / "unrelated.txt"
+        self.other.write_text("unrelated", encoding="utf-8")
+        self.dep = {"id": "001", "scoped_input_digests": {
+            "dependency.txt": planctl.file_sha256(self.source)}}
+        self.consumer = {"id": "002", "dependencies": ["001"]}
+        self.unrelated = {"id": "003", "scoped_input_digests": {
+            "unrelated.txt": planctl.file_sha256(self.other)}}
+        self.manifest = {"repo_root": str(self.repo), "tasks": [
+            self.dep, self.consumer, self.unrelated]}
+        planctl.assign_task_contract_digests(self.manifest["tasks"])
+        self.receipt = planctl.build_task_receipt(
+            self.manifest, self.consumer, None, None)
+
+    def verdict(self):
+        return planctl.validate_receipt(
+            self.receipt, self.consumer, manifest=self.manifest)
+
+    def test_unrelated_change_does_not_invalidate_receipt(self):
+        self.assertTrue(self.verdict()["valid"])
+        self.other.write_text("different", encoding="utf-8")
+        self.assertTrue(self.verdict()["valid"])
+
+    def test_dependency_change_invalidates_receipt_without_revision(self):
+        self.assertTrue(self.verdict()["valid"])
+        self.source.write_text("changed", encoding="utf-8")
+        result = self.verdict()
+        self.assertFalse(result["valid"])
+        self.assertIn("contract_digest_mismatch", result["reasons"])
+
+    def test_dependency_disappearance_invalidates_receipt(self):
+        self.assertTrue(self.verdict()["valid"])
+        self.source.unlink()
+        self.assertFalse(self.verdict()["valid"])
+
+    def test_direct_input_change_invalidates_receipt(self):
+        receipt = planctl.build_task_receipt(
+            self.manifest, self.dep, None, None)
+        self.assertTrue(planctl.validate_receipt(
+            receipt, self.dep, manifest=self.manifest)["valid"])
+        self.source.write_text("changed", encoding="utf-8")
+        verdict = planctl.validate_receipt(
+            receipt, self.dep, manifest=self.manifest)
+        self.assertFalse(verdict["valid"])
+        self.assertIn("scoped_input_mismatch:dependency.txt", verdict["reasons"])
+
+
 if __name__ == "__main__":
     unittest.main()

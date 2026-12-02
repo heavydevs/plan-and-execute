@@ -2721,6 +2721,33 @@ def register_receipt_validator(
         RECEIPT_VALIDATOR_EXTENSIONS.append(validator)
 
 
+def _receipt_scope_overrides(
+    manifest: dict[str, Any],
+    task_id: str,
+    explicit_scope: dict[str, str] | None,
+) -> dict[str, dict[str, str]]:
+    """Observe only this task and its transitive dependencies, not the whole tree."""
+    by_id = {str(item["id"]): item for item in manifest.get("tasks", [])}
+    root = manifest.get("repo_root")
+    repo_root = Path(root) if isinstance(root, str) and root else None
+    overrides: dict[str, dict[str, str]] = {}
+    visited: set[str] = set()
+    pending = [task_id]
+    while pending:
+        current_id = pending.pop()
+        if current_id in visited or current_id not in by_id:
+            continue
+        visited.add(current_id)
+        current = by_id[current_id]
+        declared = dict(current.get("scoped_input_digests") or {})
+        if current_id == task_id and explicit_scope is not None:
+            overrides[current_id] = dict(explicit_scope)
+        elif declared and repo_root is not None:
+            overrides[current_id] = observe_scoped_input_digests(repo_root, declared)
+        pending.extend(str(dep) for dep in current.get("dependencies", []))
+    return overrides
+
+
 def validate_receipt(
     receipt: Any,
     task: dict[str, Any],
@@ -2748,10 +2775,13 @@ def validate_receipt(
         if scoped_input_digests is not None
         else dict(task.get("scoped_input_digests") or {})
     )
+    overrides = None
+    if manifest is not None and isinstance(manifest.get("tasks"), list):
+        overrides = _receipt_scope_overrides(manifest, task_id, scoped_input_digests)
+        resolved_scoped = overrides.get(task_id, resolved_scoped)
     if expected_contract_digest is not None:
         expected = expected_contract_digest
     elif manifest is not None and isinstance(manifest.get("tasks"), list):
-        overrides = {task_id: resolved_scoped} if scoped_input_digests is not None else None
         expected = compute_task_contract_digests(
             manifest["tasks"], scoped_input_digests_by_task=overrides
         ).get(task_id) or task_contract_digest(task, scoped_input_digests=resolved_scoped)
@@ -2805,6 +2835,9 @@ def validate_receipt(
         reasons.append("contract_digest_mismatch")
 
     if resolved_scoped:
+        for rel, observed_sha in sorted(resolved_scoped.items()):
+            if observed_sha == "missing":
+                reasons.append(f"scoped_input_unavailable:{rel}")
         receipt_inputs = receipt.get("scoped_input_digests")
         if not isinstance(receipt_inputs, dict):
             reasons.append("missing_scoped_input_digests")
@@ -2920,8 +2953,17 @@ def observe_scoped_input_digests(repo_root: Path, declared: dict[str, str]) -> d
     """Hash each declared scoped input on disk; a CRLF checkout of an LF-pinned file still matches."""
     observed: dict[str, str] = {}
     for rel, expected in sorted(declared.items()):
-        target = repo_root / rel
-        if target.is_symlink() or not target.is_file():
+        relative = Path(rel)
+        if relative.anchor or not relative.parts or ".." in relative.parts:
+            observed[rel] = "missing"
+            continue
+        try:
+            reject_symlink_components(repo_root, relative, "Scoped receipt input")
+        except PlanError:
+            observed[rel] = "missing"
+            continue
+        target = repo_root / relative
+        if not target.is_file():
             observed[rel] = "missing"
             continue
         actual = file_sha256(target)
@@ -6807,7 +6849,12 @@ def complete_task(
             # A bare `planctl complete --report` cannot bind a fabricated
             # sidecar to the completion receipt via worker-supplied JSON.
             receipt["runner_proof_sha256"] = runner_proof_sha256
-        verdict = validate_receipt(receipt, task, manifest=manifest)
+        # A new completion must match the declared input contract, not silently
+        # rebind to modified files. Resume checks observe the current dependency
+        # closure through the same receipt-validity function.
+        verdict = validate_receipt(
+            receipt, task, manifest=manifest, scoped_input_digests=declared_inputs
+        )
         if not verdict["valid"]:
             raise PlanError(
                 f"Task {task['id']} completion receipt failed validity check: {', '.join(verdict['reasons'])}"
