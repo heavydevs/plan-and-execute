@@ -97,7 +97,7 @@ After every TODO and final deterministic validation pass:
 python <skill-dir>/scripts/planctl_concise.py cleanup --plan <plan-path>
 ```
 
-Cleanup must refuse unsafe paths/symlinks, incomplete plans, or missing summary state unless an explicit force path is used by a deliberate lifecycle operation.
+Cleanup verifies the on-disk manifest against its sentinel and expected repository-relative workspace. Parent traversal, symlinked or junction-based control files and job workspaces, missing or mismatched sentinels, and mismatched ownership must be refused even with force. Force can bypass only the completion/summary preconditions, not ownership or job safety. A caller's modified or stale manifest cannot authorize deletion.
 
 The product of the plan remains: source changes, tests, generated product files, commits, and unrelated repository state are outside the plan directory and must not be removed.
 

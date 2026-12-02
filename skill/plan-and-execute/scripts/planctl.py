@@ -1341,8 +1341,8 @@ def reject_symlink_components(root: Path, relative: Path, field: str) -> None:
         current = current / part
         # `exists()` is false for dangling links. Still reject them before any
         # later filesystem operation can follow a newly introduced target.
-        if current.is_symlink():
-            raise PlanError(f"{field} must not traverse a symlink: {current}")
+        if current.is_symlink() or getattr(current, "is_junction", lambda: False)():
+            raise PlanError(f"{field} must not traverse a symlink or junction: {current}")
 
 
 def checked_relative_path(value: str, field: str) -> str:
@@ -2530,24 +2530,46 @@ def render_todo(manifest: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _workspace_identity(manifest: dict[str, Any]) -> tuple[Path, Path, str]:
+    """Return the verified ownership coordinates, never a parent or absolute work path."""
+    if not isinstance(manifest, dict):
+        raise PlanError("Plan manifest must be an object")
+    root = manifest.get("repo_root")
+    work = manifest.get("work_root")
+    identifier = manifest.get("plan_id")
+    if not all(isinstance(value, str) and value.strip() for value in (root, work, identifier)):
+        raise PlanError("Plan workspace ownership fields are missing or invalid")
+    work_relative = Path(work)
+    if work_relative.anchor or not work_relative.parts or ".." in work_relative.parts:
+        raise PlanError("Plan work root must be a non-empty repository-relative directory")
+    if identifier in {".", ".."} or "/" in identifier or "\\" in identifier or Path(identifier).anchor:
+        raise PlanError("Plan ID must be a single directory name")
+    repo_root = Path(root).resolve()
+    reject_symlink_components(repo_root, work_relative, "Plan work root")
+    return repo_root, work_relative, identifier
+
+
 def load_plan(plan_arg: str | Path) -> tuple[Path, dict[str, Any]]:
     raw = Path(plan_arg).expanduser()
+    if ".." in raw.parts:
+        raise PlanError("Plan workspace path must not contain parent traversal")
     candidate = raw.parent if raw.name == MANIFEST else raw
     candidate = absolute_lexical(candidate)
-    if candidate.is_symlink():
-        raise PlanError("Plan directory must not be a symlink")
+    if candidate.is_symlink() or getattr(candidate, "is_junction", lambda: False)():
+        raise PlanError("Plan directory must not be a symlink or junction")
     sentinel = candidate / SENTINEL
     manifest_path = candidate / MANIFEST
+    if any(path.is_symlink() or getattr(path, "is_junction", lambda: False)()
+           for path in (sentinel, manifest_path)):
+        raise PlanError("Plan sentinel and manifest must not be symlinks or junctions")
     if not sentinel.is_file() or not manifest_path.is_file():
         raise PlanError(f"Not a valid plan workspace: {candidate}")
     sentinel_data = read_json(sentinel)
     manifest = read_json(manifest_path)
-    if sentinel_data.get("plan_id") != manifest.get("plan_id"):
+    repo_root, work_relative, identifier = _workspace_identity(manifest)
+    if not isinstance(sentinel_data, dict) or sentinel_data.get("plan_id") != identifier:
         raise PlanError("Plan sentinel and manifest do not match")
-    repo_root = Path(manifest["repo_root"]).resolve()
-    work_relative = Path(manifest["work_root"])
-    reject_symlink_components(repo_root, work_relative, "Plan work root")
-    expected_lexical = absolute_lexical(repo_root / work_relative / manifest["plan_id"])
+    expected_lexical = absolute_lexical(repo_root / work_relative / identifier)
     if expected_lexical != candidate:
         raise PlanError(f"Plan path mismatch: expected {expected_lexical}, got {candidate}")
     if expected_lexical.resolve() != candidate.resolve():
@@ -7123,21 +7145,22 @@ def deterministic_summary(manifest: dict[str, Any]) -> str:
 
 
 def cleanup_plan(plan_dir: Path, manifest: dict[str, Any], force: bool = False) -> None:
-    if plan_dir.is_symlink():
-        raise PlanError("Refusing to delete a symlinked plan directory")
-    repo_root = Path(manifest["repo_root"]).resolve()
-    work_relative = Path(manifest["work_root"])
-    reject_symlink_components(repo_root, work_relative, "Plan work root")
-    expected = absolute_lexical(repo_root / work_relative / manifest["plan_id"])
-    if expected != absolute_lexical(plan_dir) or expected.resolve() != plan_dir.resolve():
-        raise PlanError("Refusing cleanup because plan path does not match manifest")
-    if not (plan_dir / SENTINEL).is_file():
-        raise PlanError("Refusing cleanup without sentinel")
+    plan_dir, disk_manifest = load_plan(plan_dir)
+    if _workspace_identity(manifest) != _workspace_identity(disk_manifest):
+        raise PlanError("Refusing cleanup because manifest ownership changed")
+    # Completion and cleanup authorization come from the on-disk authority,
+    # not a caller's stale or modified copy of the manifest.
+    manifest = disk_manifest
     jobs_root = plan_dir / "jobs"
+    if jobs_root.is_symlink() or getattr(jobs_root, "is_junction", lambda: False)():
+        raise PlanError("Refusing cleanup through a symlink or junction job workspace")
     if jobs_root.exists():
+        if not jobs_root.is_dir():
+            raise PlanError("Refusing cleanup with an invalid job workspace")
         import jobctl
         for job_dir in jobs_root.iterdir():
-            if not job_dir.is_dir():
+            if (job_dir.is_symlink() or getattr(job_dir, "is_junction", lambda: False)()
+                    or not job_dir.is_dir()):
                 raise PlanError("Refusing cleanup with an invalid job workspace")
             try:
                 state = jobctl.status_job(plan_dir, job_dir.name)
