@@ -435,40 +435,57 @@ def runner_lease(plan_arg: str | Path, *, force: bool = False) -> Iterator[dict[
         release_lease(plan_dir, token)
 
 def recover_interrupted_tasks(plan_arg: str | Path, *, allow_live_lease: bool = False) -> int:
-    plan_dir, manifest = planctl.load_plan(plan_arg)
-    lease = read_lease(plan_dir)
-    if lease_is_live(lease):
-        if not allow_live_lease or planctl.bound_runner_lease(plan_dir) is None:
-            raise LifecycleError("Cannot recover while another runner is live or ownership is uncertain")
-        planctl.assert_runner_lease(plan_dir, require_owned_if_present=True)
-    recovered = 0
-    recovered_subtasks: list[dict[str, str]] = []
-    for task in manifest.get("tasks", []):
-        if task.get("status") != "in_progress":
-            continue
-        for subtask_id in planctl.recover_in_progress_subtasks(
-            task,
-            "Previous execution ended unexpectedly; recovered for resume.",
-        ):
-            recovered_subtasks.append(
-                {"task_id": str(task.get("id")), "subtask_id": subtask_id}
+    plan_dir, _ = planctl.load_plan(plan_arg)
+    with planctl.plan_writer_lock(plan_dir):
+        plan_dir, manifest = planctl.load_plan(plan_dir)
+        lease = read_lease(plan_dir)
+        if lease_is_live(lease):
+            if not allow_live_lease or planctl.bound_runner_lease(plan_dir) is None:
+                raise LifecycleError("Cannot recover while another runner is live or ownership is uncertain")
+            planctl.assert_runner_lease(plan_dir, require_owned_if_present=True)
+        recovered = 0
+        recovered_subtasks: list[dict[str, str]] = []
+        uncertain_tasks: list[str] = []
+        reason = (
+            "Previous execution ended after task claim; external effects may have occurred "
+            "without a saved result. Reconcile before replay."
+        )
+        for task in manifest.get("tasks", []):
+            if task.get("status") != "in_progress":
+                continue
+            for subtask_id in planctl.recover_in_progress_subtasks(task, reason):
+                recovered_subtasks.append(
+                    {"task_id": str(task.get("id")), "subtask_id": subtask_id}
+                )
+            task["status"] = "pending"
+            task["last_error"] = reason
+            task["execution_uncertainty"] = {
+                "status": "uncertain",
+                "detected_at": planctl.now_utc(),
+                "reason": reason,
+                "attempt": int(task.get("attempts", 0) or 0),
+            }
+            task.setdefault("history", []).append(
+                {
+                    "at": planctl.now_utc(),
+                    "event": "recovered_after_interruption",
+                    "execution_uncertain": True,
+                    "reconciliation_required": True,
+                }
             )
-        task["status"] = "pending"
-        task["last_error"] = "Previous execution ended unexpectedly; recovered for resume."
-        task.setdefault("history", []).append(
-            {"at": planctl.now_utc(), "event": "recovered_after_interruption"}
-        )
-        recovered += 1
-    if recovered:
-        planctl.append_event(
-            manifest,
-            "execution_recovered",
-            recovered_tasks=recovered,
-            recovered_subtasks=recovered_subtasks,
-            technical_failures_added=0,
-        )
-        planctl.save_manifest(plan_dir, manifest)
-    return recovered
+            uncertain_tasks.append(str(task.get("id")))
+            recovered += 1
+        if recovered:
+            planctl.append_event(
+                manifest,
+                "execution_recovered",
+                recovered_tasks=recovered,
+                recovered_subtasks=recovered_subtasks,
+                uncertain_tasks=uncertain_tasks,
+                technical_failures_added=0,
+            )
+            planctl.save_manifest(plan_dir, manifest)
+        return recovered
 
 
 def status_payload(repo_root: str | Path = ".", work_root: str = DEFAULT_WORK_ROOT) -> dict[str, Any]:
@@ -484,6 +501,11 @@ def status_payload(repo_root: str | Path = ".", work_root: str = DEFAULT_WORK_RO
     plan_dir, manifest = active
     lease = read_lease(plan_dir)
     live = lease_is_live(lease)
+    uncertain_tasks = [
+        str(task.get("id"))
+        for task in manifest.get("tasks", [])
+        if planctl.execution_outcome_uncertain(task)
+    ]
     return {
         "status": "running" if live else str(manifest.get("state", "planned")),
         "repo_root": str(root),
@@ -494,6 +516,8 @@ def status_payload(repo_root: str | Path = ".", work_root: str = DEFAULT_WORK_RO
         "plan_relative": relative_plan_path(root, plan_dir),
         "summary_status": manifest.get("summary_status"),
         "tasks": task_counts(manifest),
+        "uncertain_tasks": uncertain_tasks,
+        "reconciliation_required": bool(uncertain_tasks and not live),
         "runner": lease if live else None,
     }
 
