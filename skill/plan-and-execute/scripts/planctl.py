@@ -7143,6 +7143,10 @@ def fail_task(
     """
     task = find_task(manifest, task_id)
     assert_execution_reconciliation_current(manifest, task)
+    if execution_outcome_uncertain(task):
+        raise PlanError(
+            f"Task {task['id']} has an uncertain execution outcome; reconcile external effects before recording failure"
+        )
     if task["status"] != "in_progress":
         raise PlanError(f"Task {task['id']} is not in progress")
     recovered_subtasks = recover_in_progress_subtasks(task, reason)
