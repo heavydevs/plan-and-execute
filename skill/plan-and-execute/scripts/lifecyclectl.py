@@ -465,6 +465,7 @@ def recover_interrupted_tasks(plan_arg: str | Path, *, allow_live_lease: bool = 
                 "status": "uncertain",
                 "detected_at": planctl.now_utc(),
                 "reason": reason,
+                "task_id": str(task.get("id")),
                 "attempt": int(task.get("attempts", 0) or 0),
             }
             task.setdefault("history", []).append(
